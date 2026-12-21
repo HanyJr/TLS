@@ -1170,7 +1170,34 @@ mod imp {
                     if let (true, Some((text, el))) = (from_rc, hit) {
                         if let Some((l, t, r, b)) = rect(&el) {
                             if r > l && b > t {
-                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2), names: Vec::new() });
+                                // the banner this text sits on: the first parent at least 50 pt tall
+                                let mut card = (l, t, r, b);
+                                let mut cur = el.el("AXParent");
+                                for _ in 0..6 {
+                                    let Some(p) = cur else { break };
+                                    if let Some(rc) = rect(&p) {
+                                        if rc.3 - rc.1 >= 50 {
+                                            card = rc;
+                                            break;
+                                        }
+                                    }
+                                    cur = p.el("AXParent");
+                                }
+                                let mut names = Vec::new();
+                                self.walk(&w, false, |e, n| {
+                                    if let Some((a, b2, c, d)) = rect(e) {
+                                        let (cx, cy) = ((a + c) / 2, (b2 + d) / 2);
+                                        if cx >= card.0 && cx <= card.2 && cy >= card.1 && cy <= card.3 {
+                                            for x in &n.words {
+                                                if *x != text && !names.contains(x) {
+                                                    names.push(x.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Step::Go
+                                });
+                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2), names });
                             }
                         }
                     }

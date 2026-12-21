@@ -788,6 +788,30 @@ fn run_rc_notes(app: AppHandle, gate: Arc<RcGate>) {
             (Some(_), _) if last_reply.map(|t| t.elapsed() > Duration::from_millis(3500)).unwrap_or(true) => armed = true,
             _ => {}
         }
+        // only chat messages from company employees: never a text (SMS), never a client
+        let found = found.and_then(|note| {
+            let mut lines = note.names.clone();
+            lines.push(note.text.clone());
+            let short: String = lines.join(" | ").chars().take(160).collect();
+            let skip = if rc_is_text(&lines) {
+                Some("it's a text message")
+            } else if rc_employee(&lines).is_none() {
+                Some("the sender isn't on the employee list")
+            } else {
+                None
+            };
+            match skip {
+                Some(why) => {
+                    let key = format!("skip {short}");
+                    if !noticed.contains_key(&key) {
+                        noticed.insert(key, Instant::now());
+                        log(&app, &format!("RC  request NOT answered: {why} ({short})"));
+                    }
+                    None
+                }
+                None => Some(note),
+            }
+        });
         if let Some(note) = found {
             // one reply per notification, and at most one reply every 2 seconds
             if armed && gate.gap_ok() {
@@ -800,7 +824,11 @@ fn run_rc_notes(app: AppHandle, gate: Arc<RcGate>) {
                     let clicked = ms(t0.elapsed());
                     let short: String = note.text.chars().take(80).collect();
                     match u.rc_reply(&note.names) {
-                        Ok(how) => log(&app, &format!("RC  request seen (found in {scan_ms} ms) -> clicked {clicked} ms | RingCentral {how} | + sent ({short})")),
+                        Ok(how) => log(&app, &format!("RC  request from {} (found in {scan_ms} ms) -> clicked {clicked} ms | RingCentral {how} | + sent ({short})", {
+                            let mut l = note.names.clone();
+                            l.push(note.text.clone());
+                            rc_employee(&l).unwrap_or_default()
+                        })),
                         Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
                     }
                     gate.done();

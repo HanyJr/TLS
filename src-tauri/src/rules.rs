@@ -126,3 +126,81 @@ mod tests {
         }
     }
 }
+
+// ------------------------------------------------------------------ RC: who may get a "+"
+
+/// Supervisors (full names, from the team sheet)
+pub const RC_SUPERVISORS: &[&str] = &[
+    "Victor Grant", "Martin Belfort", "Owen Walker", "Sebastian Bernaz", "Ian Brown",
+    "Daskin Edwards", "Elliot Rowan", "Eugene Capri", "Miguel Moretti", "Zane Malik",
+];
+
+/// Customer service (first names only, as on the CS schedule)
+pub const RC_CS: &[&str] = &[
+    // KIV CS
+    "Carson", "Alicia", "Cinthy", "Steffony", "Alfred", "Ness", "Bucky", "Sarah", "Jacklyn", "Florence",
+    "Adrian", "Maynard", "Walter", "Axel",
+    // CAI CS
+    "Kiesha", "Otto", "Alaric", "Lucian", "Chad", "Enzo", "Milo", "Idris", "Nathaniel", "Edwin",
+    // schedule changes, verification, concierge, special services
+    "Hannah", "Nada", "Amanda", "Mary", "Milly", "Aiden", "Roxy", "Vivienne", "Sonya", "Anthony",
+];
+
+fn words_of(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-').filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
+}
+
+/// Which employee sent this notification, if any. A line counts when it is (or starts with)
+/// a supervisor's full name, or starts with a CS first name ("Chad Moore", "Chad: request").
+pub fn rc_employee(lines: &[String]) -> Option<String> {
+    for line in lines {
+        for part in line.split([':', '\n']) {
+            let w = words_of(part);
+            if w.is_empty() {
+                continue;
+            }
+            for s in RC_SUPERVISORS {
+                let sw = words_of(s);
+                if w.len() >= sw.len() && w[..sw.len()] == sw[..] {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(c) = RC_CS.iter().find(|c| w[0] == c.to_lowercase()) {
+                return Some(format!("{c} (CS)"));
+            }
+        }
+    }
+    None
+}
+
+/// A text message (SMS) rather than a RingCentral chat message: never answered.
+pub fn rc_is_text(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let low = l.to_lowercase();
+        let digits = l.chars().filter(|c| c.is_ascii_digit()).count();
+        low.contains("text message") || low.contains("sms") || low.contains("new text") || low.contains("mms")
+            || (digits >= 7 && l.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c)))
+    })
+}
+
+#[cfg(test)]
+mod rc_tests {
+    use super::*;
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn employees() {
+        assert_eq!(rc_employee(&v(&["Zane Malik", "request"])), Some("Zane Malik".into()));
+        assert_eq!(rc_employee(&v(&["Sales CAI", "Chad Moore: request"])), Some("Chad (CS)".into()));
+        assert_eq!(rc_employee(&v(&["John Smith", "request"])), None);
+        assert_eq!(rc_employee(&v(&["Zane", "request"])), None); // supervisors need the full name
+        assert_eq!(rc_employee(&v(&["Richard", "I have a request"])), None);
+    }
+    #[test]
+    fn texts() {
+        assert!(rc_is_text(&v(&["(555) 123-4567", "request"])));
+        assert!(rc_is_text(&v(&["New text message", "req"])));
+        assert!(!rc_is_text(&v(&["Zane Malik", "request"])));
+    }
+}
