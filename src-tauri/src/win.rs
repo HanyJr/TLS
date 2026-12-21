@@ -290,6 +290,8 @@ mod imp {
     pub struct RcNote {
         pub text: String,
         pub at: (i32, i32),
+        /// the other words on that same notification (who sent it, which chat)
+        pub names: Vec<String>,
     }
 
     unsafe extern "system" fn collect_visible(h: HWND, l: LPARAM) -> i32 {
@@ -386,7 +388,32 @@ mod imp {
                 if let Some((n, el)) = named.iter().find(|(n, _)| is_req(n)) {
                     if let Some((l, t, r, b)) = rect(el) {
                         if r > l && b > t {
-                            return Some(RcNote { text: n.clone(), at: ((l + r) / 2, (t + b) / 2) });
+                            // the notification this text sits on: the first parent at least 60 px tall
+                            let mut card = (l, t, r, b);
+                            if let Ok(walker) = self.a.create_tree_walker() {
+                                let mut cur = (*el).clone();
+                                for _ in 0..6 {
+                                    let Ok(p) = walker.get_parent(&cur) else { break };
+                                    if let Some(rc) = rect(&p) {
+                                        if rc.3 - rc.1 >= 60 {
+                                            card = rc;
+                                            break;
+                                        }
+                                    }
+                                    cur = p;
+                                }
+                            }
+                            let names = named
+                                .iter()
+                                .filter(|(x, e)| {
+                                    x != n && rect(e).map(|(a, b2, c, d)| {
+                                        let (cx, cy) = ((a + c) / 2, (b2 + d) / 2);
+                                        cx >= card.0 && cx <= card.2 && cy >= card.1 && cy <= card.3
+                                    }).unwrap_or(false)
+                                })
+                                .map(|(x, _)| x.clone())
+                                .collect();
+                            return Some(RcNote { text: n.clone(), at: ((l + r) / 2, (t + b) / 2), names });
                         }
                     }
                 }
@@ -394,58 +421,52 @@ mod imp {
             None
         }
 
-        /// After the chat was opened: type + and Enter the moment RingCentral is ready.
-        /// Ready = its message box has focus, or its title shows the chat just switched,
-        /// or (when neither can be seen) 200 ms after RingCentral came to the front.
-        /// `before` is RingCentral's title from just before the click.
-        pub fn rc_reply(&self, before: &str, was_front: bool) -> Result<String, String> {
+        /// After the notification was clicked: type + and Enter only when RingCentral's title shows
+        /// the chat that notification came from (its sender or chat name). Never on a timer, so a
+        /// "+" can't land in whatever chat happened to be open.
+        pub fn rc_prepare(&self) {}
+
+        pub fn rc_reply(&self, names: &[String]) -> Result<String, String> {
             let start = std::time::Instant::now();
             let deadline = start + std::time::Duration::from_millis(2500);
-            let mut rc_window = 0isize;
-            let mut rc_since: Option<std::time::Instant> = None;
-            let mut switched: Option<std::time::Instant> = None;
-            let done = |front: std::time::Duration, why: &str| {
-                type_plus_enter();
-                format!("in front {} ms, + at {} ms ({why})", front.as_millis(), start.elapsed().as_millis())
-            };
+            let wanted: Vec<String> = names
+                .iter()
+                .map(|n| n.trim().to_lowercase())
+                .filter(|n| n.chars().count() >= 3 && !n.contains("ringcentral") && !matches!(n.as_str(), "close" | "dismiss" | "settings" | "reply" | "now"))
+                .collect();
+            if wanted.is_empty() {
+                return Err("the notification has no sender name to check the chat against".into());
+            }
+            let mut front_at: Option<std::time::Duration> = None;
+            let mut last_title = String::new();
+            let mut matched: Option<std::time::Instant> = None;
             while std::time::Instant::now() < deadline {
                 let fg = foreground();
                 if exe_of(fg) == "ringcentral.exe" {
-                    rc_window = fg;
-                    let since = *rc_since.get_or_insert_with(std::time::Instant::now);
-                    let front = since - start;
-                    // the message box of the OLD chat can have focus for a moment, so only a chat switch
-                    // (title) or enough time counts as ready
-                    if !before.is_empty() && chat_of(&title(fg)) != chat_of(before) {
-                        if switched.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_millis(40) {
-                            return Ok(done(front, "chat opened"));
+                    front_at.get_or_insert(start.elapsed());
+                    last_title = title(fg);
+                    let chat = chat_of(&last_title).to_lowercase();
+                    if wanted.iter().any(|w| chat.contains(w.as_str())) {
+                        // right chat: a moment for its message box, then type
+                        if matched.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_millis(40) {
+                            type_plus_enter();
+                            return Ok(format!(
+                                "in front {} ms, + at {} ms (chat: {})",
+                                front_at.unwrap_or_default().as_millis(),
+                                start.elapsed().as_millis(),
+                                chat_of(&last_title)
+                            ));
                         }
+                    } else {
+                        matched = None;
                     }
-                    // RingCentral was already in front: the chat switch can't be seen by it coming forward
-                    let wait = if was_front { 400 } else { 220 };
-                    if since.elapsed() >= std::time::Duration::from_millis(wait) {
-                        return Ok(done(front, "timer"));
-                    }
-                } else {
-                    rc_since = None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if rc_window == 0 {
+            if front_at.is_none() {
                 return Err("RingCentral didn't come to the front".into());
             }
-            // the chat is open but the message box isn't focused: focus the last text box and type
-            let root = self.a.element_from_handle(Handle::from(rc_window)).map_err(|e| e.to_string())?;
-            let cond = self.a.create_property_condition(UIProperty::ControlType, Variant::from(ControlType::Edit as i32), None).map_err(|e| e.to_string())?;
-            let boxes = root.find_all(TreeScope::Descendants, &cond).map_err(|e| e.to_string())?;
-            let bx = boxes.into_iter().filter(|b| b.is_enabled().unwrap_or(false) && !b.is_offscreen().unwrap_or(true)).last().ok_or("no message box found")?;
-            bx.set_focus().map_err(|e| e.to_string())?;
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            if foreground() != rc_window {
-                return Err("RingCentral lost focus".into());
-            }
-            type_plus_enter();
-            Ok(format!("+ at {} ms (focused the box)", start.elapsed().as_millis()))
+            Err(format!("didn't type: RingCentral shows {:?}, not the chat from the notification ({})", last_title, names.join(" | ")))
         }
     }
 
@@ -492,11 +513,7 @@ mod imp {
     }
 
     impl Uia {
-        /// Just before the click: RingCentral's title (which chat is open) and whether it's in front.
-        pub fn rc_before(&self) -> (String, bool) {
-            let t = visible_windows().into_iter().find(|&h| exe_of(h) == "ringcentral.exe" && title(h).contains("RingCentral")).map(title).unwrap_or_default();
-            (t, exe_of(foreground()) == "ringcentral.exe")
-        }
+
 
         /// Everything RingCentral's main window shows (woken first, like Chrome), plus its unread count.
         pub fn rc_scan(&self) -> Option<RcScan> {
@@ -540,7 +557,7 @@ mod imp {
             }
             // nothing to press: click it and put the mouse back
             let (l, t, r, b) = rect(el).ok_or("the chat has no position")?;
-            rc_open(&RcNote { text: String::new(), at: ((l + r) / 2, (t + b) / 2) });
+            rc_open(&RcNote { text: String::new(), at: ((l + r) / 2, (t + b) / 2), names: Vec::new() });
             Ok(())
         }
     }
@@ -1061,6 +1078,8 @@ mod imp {
     pub struct RcNote {
         pub text: String,
         pub at: (i32, i32),
+        /// the other words on that same notification (who sent it, which chat)
+        pub names: Vec<String>,
     }
 
     /// Every window owner (all layers): notifications sit above normal windows.
@@ -1151,7 +1170,7 @@ mod imp {
                     if let (true, Some((text, el))) = (from_rc, hit) {
                         if let Some((l, t, r, b)) = rect(&el) {
                             if r > l && b > t {
-                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2) });
+                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2), names: Vec::new() });
                             }
                         }
                     }
@@ -1160,72 +1179,50 @@ mod imp {
             None
         }
 
-        /// After the chat was opened: type + and Enter the moment RingCentral is ready
-        /// (message box focused, title shows the chat switched, or 200 ms in front).
-        pub fn rc_reply(&self, before: &str, was_front: bool) -> Result<String, String> {
+        /// After the banner was clicked: type + and Enter only once RingCentral shows a NEW chat
+        /// (a different message box got focus, or its title names the sender). Never on a timer,
+        /// so a "+" can't land in whatever chat happened to be open.
+        pub fn rc_reply(&self, names: &[String]) -> Result<String, String> {
             let editable = |role: &str| matches!(role, "AXTextArea" | "AXTextField");
             let start = std::time::Instant::now();
-            // the box that had focus before the click (the old chat's): a different box getting focus = new chat
+            let deadline = start + std::time::Duration::from_millis(3000);
+            let wanted: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| n.chars().count() >= 3 && !n.contains("ringcentral")).collect();
+            // the box that had focus before (the old chat's)
             let old_box = rc_pid_any().and_then(app).and_then(|a| a.el("AXFocusedUIElement"));
-            let deadline = start + std::time::Duration::from_millis(2500);
-            let mut rc_pid = 0isize;
-            let mut rc_since: Option<std::time::Instant> = None;
-            let mut switched: Option<std::time::Instant> = None;
-            let done = |front: std::time::Duration, why: &str| {
-                type_plus_enter();
-                format!("in front {} ms, + at {} ms ({why})", front.as_millis(), start.elapsed().as_millis())
-            };
+            let mut front_at: Option<std::time::Duration> = None;
+            let mut ready: Option<std::time::Instant> = None;
             while std::time::Instant::now() < deadline {
                 if let Some(p) = rc_front() {
-                    rc_pid = p;
-                    let since = *rc_since.get_or_insert_with(std::time::Instant::now);
-                    let front = since - start;
+                    front_at.get_or_insert(start.elapsed());
                     let a = app(p);
+                    let mut why = "";
                     if let Some(f) = a.as_ref().and_then(|a| a.el("AXFocusedUIElement")) {
                         let new_box = old_box.as_ref().map(|o| unsafe { CFEqual(o.0, f.0) } == 0).unwrap_or(true);
                         if new_box && f.text("AXRole").map(|r| editable(&r)).unwrap_or(false) {
-                            if switched.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_millis(30) {
-                                return Ok(done(front, "new chat's message box"));
-                            }
+                            why = "new chat's message box";
                         }
                     }
-                    let now_title = a.as_ref().and_then(|a| a.el("AXMainWindow")).and_then(|w| w.text("AXTitle")).unwrap_or_default();
-                    if !before.is_empty() && !now_title.is_empty() && chat_of(&now_title) != chat_of(before) {
-                        if switched.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_millis(40) {
-                            return Ok(done(front, "chat opened"));
+                    if why.is_empty() && !wanted.is_empty() {
+                        let t = a.as_ref().and_then(|a| a.el("AXMainWindow")).and_then(|w| w.text("AXTitle")).unwrap_or_default().to_lowercase();
+                        if wanted.iter().any(|w| t.contains(w.as_str())) {
+                            why = "title shows the chat";
                         }
                     }
-                    // nothing to see: give the Mac a bit longer, opening from a banner is slower there
-                    let wait = if was_front { 550 } else { 400 };
-                    if since.elapsed() >= std::time::Duration::from_millis(wait) {
-                        return Ok(done(front, "timer"));
+                    if !why.is_empty() {
+                        if ready.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_millis(40) {
+                            type_plus_enter();
+                            return Ok(format!("in front {} ms, + at {} ms ({why})", front_at.unwrap_or_default().as_millis(), start.elapsed().as_millis()));
+                        }
+                    } else {
+                        ready = None;
                     }
-                } else {
-                    rc_since = None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if rc_pid == 0 {
+            if front_at.is_none() {
                 return Err("RingCentral didn't come to the front".into());
             }
-            // chat open but the message box isn't focused: focus the last text box and type
-            let w = front_window(rc_pid).ok_or("no RingCentral window")?;
-            let mut last: Option<AxEl> = None;
-            self.walk(&w, false, |el, n| {
-                if editable(&n.role) {
-                    last = Some(el.clone());
-                }
-                Step::Go
-            });
-            let bx = last.ok_or("no message box found")?;
-            let k = cfs("AXFocused");
-            unsafe { AXUIElementSetAttributeValue(bx.0, k.0, kCFBooleanTrue) };
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            if rc_front() != Some(rc_pid) {
-                return Err("RingCentral lost focus".into());
-            }
-            type_plus_enter();
-            Ok(format!("+ at {} ms (focused the box)", start.elapsed().as_millis()))
+            Err("didn't type: couldn't confirm the chat from the banner opened".into())
         }
     }
 
@@ -1261,13 +1258,11 @@ mod imp {
     }
 
     impl Uia {
-        /// Just before the click: RingCentral's title and whether it's in front.
-        /// Also switches on RingCentral's accessibility so its message box can be seen.
-        pub fn rc_before(&self) -> (String, bool) {
-            let Some(p) = rc_pid_any() else { return (String::new(), false) };
-            wake(p);
-            let t = app(p).and_then(|a| a.el("AXMainWindow")).and_then(|w| w.text("AXTitle")).unwrap_or_default();
-            (t, rc_front().is_some())
+        /// Before the click: switch on RingCentral's accessibility so its message box can be seen.
+        pub fn rc_prepare(&self) {
+            if let Some(p) = rc_pid_any() {
+                wake(p);
+            }
         }
 
         /// Everything RingCentral's window shows (woken first), plus the unread count in its title.
@@ -1728,6 +1723,8 @@ mod imp {
     pub struct RcNote {
         pub text: String,
         pub at: (i32, i32),
+        /// the other words on that same notification (who sent it, which chat)
+        pub names: Vec<String>,
     }
     pub fn rc_open(_n: &RcNote) {}
     pub struct RcScan {
@@ -1739,12 +1736,10 @@ mod imp {
         pub fn rc_note(&self, _is_req: &dyn Fn(&str) -> bool, _saw: &mut dyn FnMut(String)) -> Option<RcNote> {
             None
         }
-        pub fn rc_reply(&self, _before: &str, _was_front: bool) -> Result<String, String> {
+        pub fn rc_reply(&self, _names: &[String]) -> Result<String, String> {
             Err(UNSUPPORTED.into())
         }
-        pub fn rc_before(&self) -> (String, bool) {
-            (String::new(), false)
-        }
+        pub fn rc_prepare(&self) {}
         pub fn rc_scan(&self) -> Option<RcScan> {
             None
         }

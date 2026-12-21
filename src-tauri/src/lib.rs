@@ -732,12 +732,8 @@ fn uia_for_rc() -> win::Uia {
 
 fn run_rc(app: AppHandle) {
     let gate = Arc::new(RcGate { busy: Mutex::new(()), last: Mutex::new(None), replies: AtomicU64::new(0) });
-    {
-        // the backup watcher reads RingCentral's whole window, which is slow, so it gets its own
-        // thread and never holds up the notification watcher
-        let (app, gate) = (app.clone(), gate.clone());
-        thread::spawn(move || run_rc_window(app, gate));
-    }
+    // The RingCentral-window backup (run_rc_window) stays off: it can't confirm which chat a
+    // "request" belongs to, and a "+" must never go to a client. Notifications only.
     run_rc_notes(app, gate);
 }
 
@@ -798,12 +794,12 @@ fn run_rc_notes(app: AppHandle, gate: Arc<RcGate>) {
                 if let Ok(_busy) = gate.busy.try_lock() {
                     armed = false;
                     last_note = Some((note.text.clone(), note.at));
-                    let (before, was_front) = u.rc_before();
+                    u.rc_prepare();
                     let t0 = Instant::now();
                     win::rc_open(&note);
                     let clicked = ms(t0.elapsed());
                     let short: String = note.text.chars().take(80).collect();
-                    match u.rc_reply(&before, was_front) {
+                    match u.rc_reply(&note.names) {
                         Ok(how) => log(&app, &format!("RC  request seen (found in {scan_ms} ms) -> clicked {clicked} ms | RingCentral {how} | + sent ({short})")),
                         Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
                     }
@@ -818,6 +814,7 @@ fn run_rc_notes(app: AppHandle, gate: Arc<RcGate>) {
 
 /// Backup: RingCentral's own chat list, 5 times a second. A request counts only when it is new
 /// AND RingCentral's unread count just went up, so scrolling past an old "request" does nothing.
+#[allow(dead_code)]
 fn run_rc_window(app: AppHandle, gate: Arc<RcGate>) {
     let sh = app.state::<Arc<Shared>>().inner().clone();
     let u = uia_for_rc();
@@ -857,9 +854,9 @@ fn run_rc_window(app: AppHandle, gate: Arc<RcGate>) {
                 if gate.gap_ok() {
                     if let Ok(_busy) = gate.busy.try_lock() {
                         let short: String = text.chars().take(80).collect();
-                        let (before, was_front) = u.rc_before();
+                        u.rc_prepare();
                         let t0 = Instant::now();
-                        match u.rc_open_item(sc.window, el).and_then(|_| u.rc_reply(&before, was_front)) {
+                        match u.rc_open_item(sc.window, el).and_then(|_| u.rc_reply(&[text.clone()])) {
                             Ok(how) => log(&app, &format!("RC  request in RingCentral (read in {} ms) -> RingCentral {how} | + sent | total {} ms ({short})", ms(t0 - started), ms(t0.elapsed()))),
                             Err(e) => log(&app, &format!("RC  request in RingCentral, + not sent: {e} ({short})")),
                         }
