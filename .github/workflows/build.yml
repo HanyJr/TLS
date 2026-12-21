@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -23,6 +27,7 @@ jobs:
           workspaces: "./src-tauri -> target"
       - run: npm install
       - uses: tauri-apps/tauri-action@v0
+        id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -31,3 +36,15 @@ jobs:
           releaseBody: "Download the -setup.exe, install, then press Alt + S in Chrome on the leads page."
           releaseDraft: false
           prerelease: false
+
+      # The same installer under a name that never changes, for the download page
+      - name: Upload with a fixed name
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FILE=$(find src-tauri/target -path '*bundle/nsis/*-setup.exe' | head -1)
+          [ -n "$FILE" ] || { echo "No installer found"; exit 1; }
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cp "$FILE" Tapline-Sniper-Setup.exe
+          gh release upload "v$VERSION" Tapline-Sniper-Setup.exe --clobber --repo "${{ github.repository }}"
