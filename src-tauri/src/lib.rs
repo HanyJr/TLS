@@ -712,7 +712,10 @@ fn run_rc(app: AppHandle) {
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     };
-    let mut seen: HashMap<String, Instant> = HashMap::new();
+    // after a reply, wait until no request notification is showing, then take the next one
+    // (same text or not: every request says "request")
+    let mut armed = true;
+    let mut last_note: Option<(String, (i32, i32))> = None; // the notification answered last
     let mut noticed: HashMap<String, Instant> = HashMap::new(); // notifications written to the log
     let mut last_reply: Option<Instant> = None;
     let mut was_on = false;
@@ -720,14 +723,13 @@ fn run_rc(app: AppHandle) {
         let on = sh.settings.lock().unwrap().rc;
         if on != was_on {
             was_on = on;
-            seen.clear();
+            armed = true;
             log(&app, if on { "--- RC replies ON" } else { "--- RC replies OFF" });
         }
         if !on {
             thread::sleep(Duration::from_millis(200));
             continue;
         }
-        seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
         noticed.retain(|_, t| t.elapsed() < Duration::from_secs(120));
         // every notification TLS can see goes in the log once, so a missed request can be explained
         let mut saw_now: Vec<String> = Vec::new();
@@ -738,10 +740,20 @@ fn run_rc(app: AppHandle) {
                 log(&app, &format!("RC  sees: {}", d.chars().take(300).collect::<String>()));
             }
         }
+        match (&found, &last_note) {
+            // the last request notification is gone: ready for the next one
+            (None, _) => armed = true,
+            // a different notification (other text, or another one stacked in another spot)
+            (Some(n), Some((t, at))) if n.text != *t || n.at != *at => armed = true,
+            // the same one still showing long after the reply: Windows reused it for a new message
+            (Some(_), _) if last_reply.map(|t| t.elapsed() > Duration::from_secs(8)).unwrap_or(true) => armed = true,
+            _ => {}
+        }
         if let Some(note) = found {
-            // each notification once, and at most one reply every 2 seconds
-            if !seen.contains_key(&note.text) && last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
-                seen.insert(note.text.clone(), Instant::now());
+            // one reply per notification, and at most one reply every 2 seconds
+            if armed && last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
+                armed = false;
+                last_note = Some((note.text.clone(), note.at));
                 let t0 = Instant::now();
                 win::rc_open(&note);
                 let opened = t0.elapsed();
