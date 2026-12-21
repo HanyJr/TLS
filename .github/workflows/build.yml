@@ -73,9 +73,15 @@ jobs:
       - name: Update docs/version.json
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          printf '{ "version": "%s" }\n' "$VERSION" > docs/version.json
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git add docs/version.json
-          git commit -m "Website: version $VERSION" || exit 0
-          git pull --rebase -q origin main && git push origin HEAD:main
+          # always start from the newest main, so another run's change can't conflict; try 3 times
+          for i in 1 2 3; do
+            git fetch -q origin main && git reset -q --hard origin/main
+            printf '{ "version": "%s" }\n' "$VERSION" > docs/version.json
+            git add docs/version.json
+            git commit -q -m "Website: version $VERSION" || exit 0
+            git push -q origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1
