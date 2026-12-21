@@ -31,6 +31,10 @@
   .ghost { background: transparent; border-color: transparent; color: var(--muted); width: 24px; }
   .ghost:hover { color: var(--text); background: var(--raised); border-color: transparent; }
   .ghost[aria-expanded=true] { color: var(--text); background: var(--raised); }
+  #more { position: relative; }
+  #more.has-update::after { content: ""; position: absolute; top: 4px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  .btn.gold { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .btn.gold:hover { background: var(--accent-hover); }
   button:focus-visible, pre:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   .panel { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 2px 10px 10px; border-top: 1px solid var(--border); overflow: hidden; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 6px; }
@@ -71,7 +75,9 @@
     </div>
     <pre id="check" hidden tabindex="0" aria-label="Check result"></pre>
     <pre id="log" tabindex="0" aria-label="Log"></pre>
+    <div class="row" id="updRow" hidden style="padding-top:0"><span class="hint" id="updText"></span><button class="btn gold" id="updBtn" type="button">Update</button></div>
     <span class="hint">RC: replies + to RingCentral notifications that say Request or Req.</span>
+    <span class="hint"><span id="verText">TLS</span> · <button class="linkb" id="checkUpd" type="button" style="padding:0">Check for updates</button></span>
     <span class="hint" id="keysHint">Alt + S on / off · Alt + Shift + S check (in Chrome)</span>
   </div>
 </div>
@@ -93,6 +99,8 @@
     read_log: async () => mockLog, set_fastest: async ({ on }) => { mockFast = on; return { fastest: on }; },
     show_log_file: async () => {}, clear_log: async () => {}, panel: async () => {}, hide: async () => {}, quit: async () => {},
     permissions: async () => ({ accessibility: true, screen: true }), open_privacy: async () => {},
+    check_update: async () => { const i = { available: true, version: "1.2.1", current: "1.2.0" }; fire("update", i); return i; },
+    install_update: async () => { fire("update-stage", { stage: "download", text: "Downloading TLS 1.2.1..." }); },
   };
   const call = (c, a = {}) => T ? T.core.invoke(c, a) : mock[c](a);
   const on = (e, f) => T ? T.event.listen(e, f) : (handlers[e] = handlers[e] || []).push(f);
@@ -153,6 +161,28 @@
   on("note", ({ payload }) => status(String(payload), "err"));
   on("allowed", () => { if (!lastShot) status(idle()); });
 
+  // updates: a dot on the ⋯ button, and an Update button in the panel
+  let updVer = "", updating = false;
+  function showUpdate(info) {
+    $("verText").textContent = `TLS ${info.current}`;
+    updVer = info.available ? info.version : "";
+    $("more").classList.toggle("has-update", !!updVer);
+    $("updRow").hidden = !updVer;
+    if (updVer) { $("updText").textContent = `TLS ${updVer} is ready`; $("updBtn").textContent = `Update to ${updVer}`; if (!lastShot) status(`Update ${updVer} ready (press ⋯)`); }
+  }
+  on("update", ({ payload }) => showUpdate(payload));
+  on("update-stage", ({ payload }) => { $("updText").textContent = payload.text; if (payload.stage === "error") { $("updBtn").disabled = false; updating = false; } });
+  $("updBtn").addEventListener("click", async () => {
+    if (updating || !updVer) return; updating = true; $("updBtn").disabled = true;
+    try { await call("install_update", { version: updVer }); } catch (e) { $("updText").textContent = String(e); $("updBtn").disabled = false; updating = false; }
+  });
+  $("checkUpd").addEventListener("click", async () => {
+    $("checkUpd").textContent = "Checking...";
+    try { const i = await call("check_update"); showUpdate(i); $("checkUpd").textContent = i.available ? "Update ready" : "You have the newest"; }
+    catch (e) { $("checkUpd").textContent = "Couldn't check"; }
+    setTimeout(() => { $("checkUpd").textContent = "Check for updates"; }, 4000);
+  });
+
   // Mac: show what still needs allowing, until both are on
   let mac = false, permTimer = null;
   async function checkPerms() {
@@ -177,6 +207,7 @@
 
   (async () => {
     const a = await call("get_all");
+    $("verText").textContent = `TLS ${a.version}`;
     hotkeys = a.hotkeys; setFast(!!(a.settings && a.settings.fastest)); setRc(!!(a.settings && a.settings.rc));
     if (a.platform === "mac") { mac = true; K = "Option"; $("keysHint").textContent = "Option + S on / off · Option + Shift + S check (in Chrome)"; }
     lines = await call("read_log");

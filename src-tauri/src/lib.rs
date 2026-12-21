@@ -528,6 +528,179 @@ struct State {
     window: String,
 }
 
+// ---------------------------------------------------------------- update from inside the app
+
+/// Files TLS downloads itself don't get Windows' "came from another computer" block
+/// (or the Mac quarantine), so updates install without Unblock / Open Anyway.
+const UPDATE_WIN: &str = "https://github.com/HanyJr/TLS/releases/latest/download/TLS-Setup.exe";
+const UPDATE_MAC: &str = "https://github.com/HanyJr/TLS/releases/latest/download/TLS-Mac.dmg";
+
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Serialize)]
+struct UpdStage {
+    stage: &'static str, // "download" | "install" | "error"
+    text: String,
+}
+
+fn upd(app: &AppHandle, stage: &'static str, text: impl Into<String>) {
+    let _ = app.emit("update-stage", UpdStage { stage, text: text.into() });
+}
+
+#[cfg(target_os = "windows")]
+fn download_to(url: &str, path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::System::Com::Urlmon::URLDownloadToFileW;
+    let w = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let u = w(std::ffi::OsStr::new(url));
+    let p = w(path.as_os_str());
+    let _ = std::fs::remove_file(path);
+    // Windows' own downloader: uses the computer's proxy settings, like the browser
+    let hr = unsafe {
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        URLDownloadToFileW(std::ptr::null_mut(), u.as_ptr(), p.as_ptr(), 0, std::ptr::null_mut())
+    };
+    if hr != 0 {
+        return Err(format!("Download failed (code {:#X})", hr as u32));
+    }
+    // make sure no "came from another computer" mark is left on it
+    let _ = std::fs::remove_file(format!("{}:Zone.Identifier", path.display()));
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn download_to(url: &str, path: &std::path::Path) -> Result<(), String> {
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "--connect-timeout", "20", "-o"])
+        .arg(path)
+        .arg(url)
+        .output()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+fn do_update(app: &AppHandle, version: &str) -> Result<(), String> {
+    let dir = std::env::temp_dir().join("tls-update");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let label = if version.is_empty() { "the new version".to_string() } else { format!("TLS {version}") };
+    upd(app, "download", format!("Downloading {label}..."));
+    if cfg!(target_os = "windows") {
+        let path = dir.join("TLS-Setup.exe");
+        download_to(UPDATE_WIN, &path)?;
+        let head = std::fs::read(&path).map_err(|e| e.to_string())?;
+        if head.len() < 1_000_000 || !head.starts_with(b"MZ") {
+            return Err("The download didn't finish properly. Try again.".into());
+        }
+        upd(app, "install", format!("Installing {label}. TLS closes and opens again by itself."));
+        // /P: progress bar only, /UPDATE: keep everything, /R: open TLS again when done
+        std::process::Command::new(&path).args(["/P", "/UPDATE", "/R"]).spawn().map_err(|e| format!("Couldn't start the installer: {e}"))?;
+        thread::sleep(Duration::from_millis(700));
+        app.exit(0);
+        Ok(())
+    } else if cfg!(target_os = "macos") {
+        let dmg = dir.join("TLS-Mac.dmg");
+        download_to(UPDATE_MAC, &dmg)?;
+        // the running app bundle: .../TLS.app/Contents/MacOS/tls
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bundle = exe.ancestors().nth(3).filter(|p| p.extension().map(|e| e == "app").unwrap_or(false)).ok_or("TLS isn't running from an app bundle")?.to_path_buf();
+        let mnt = dir.join("mnt");
+        let _ = std::process::Command::new("hdiutil").arg("detach").arg(&mnt).args(["-force", "-quiet"]).status();
+        let ok = std::process::Command::new("hdiutil").arg("attach").arg(&dmg).args(["-nobrowse", "-quiet", "-noautoopen", "-mountpoint"]).arg(&mnt).status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            return Err("Couldn't open the downloaded disk image".into());
+        }
+        let new_app = std::fs::read_dir(&mnt).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.extension().map(|e| e == "app").unwrap_or(false)).ok_or("No app found in the download")?;
+        upd(app, "install", format!("Installing {label}. TLS closes and opens again by itself."));
+        let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        let script = format!(
+            "sleep 1; rm -rf {b}.old; mv {b} {b}.old && ditto {n} {b} && rm -rf {b}.old || mv {b}.old {b}; hdiutil detach {m} -quiet; xattr -dr com.apple.quarantine {b} 2>/dev/null; open {b}",
+            b = q(&bundle),
+            n = q(&new_app),
+            m = q(&mnt)
+        );
+        std::process::Command::new("/bin/sh").args(["-c", &script]).spawn().map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(300));
+        app.exit(0);
+        Ok(())
+    } else {
+        Err("Updating from inside the app works on Windows and Mac".into())
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, version: String) -> Result<(), String> {
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err("Already updating".into());
+    }
+    let app2 = app.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || do_update(&app2, &version)).await.map_err(|e| e.to_string()).and_then(|r| r);
+    UPDATING.store(false, Ordering::SeqCst);
+    if let Err(e) = &r {
+        upd(&app, "error", e.clone());
+    }
+    r
+}
+
+
+const VERSION_URL: &str = "https://hanyjr.github.io/TLS/version.json";
+
+fn newer(a: &str, b: &str) -> bool {
+    let p = |s: &str| s.trim_start_matches('v').split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let (x, y) = (p(a), p(b));
+    for i in 0..3 {
+        let (m, n) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if m != n {
+            return m > n;
+        }
+    }
+    false
+}
+
+/// The newest version on the website, or None if it couldn't be read.
+fn latest_version() -> Option<String> {
+    let dir = std::env::temp_dir().join("tls-update");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("version.json");
+    // a new address every time, so Windows never answers from its cache
+    download_to(&format!("{VERSION_URL}?t={}", chrono::Local::now().timestamp_millis()), &path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    v.get("version")?.as_str().map(|s| s.to_string())
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateInfo {
+    available: bool,
+    version: String,
+    current: String,
+}
+
+fn check_now(app: &AppHandle) -> Option<UpdateInfo> {
+    let current = app.package_info().version.to_string();
+    let latest = latest_version()?;
+    let info = UpdateInfo { available: newer(&latest, &current), version: latest, current };
+    let _ = app.emit("update", info.clone());
+    Some(info)
+}
+
+/// "Check for updates": asks the website right away.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || check_now(&app)).await.map_err(|e| e.to_string())?.ok_or("Couldn't reach the website. Check the internet connection.".into())
+}
+
+/// A quiet check a few seconds after start and every 3 hours.
+fn update_checks(app: AppHandle) {
+    thread::sleep(Duration::from_secs(8));
+    loop {
+        let _ = check_now(&app);
+        thread::sleep(Duration::from_secs(3 * 3600));
+    }
+}
+
 // ---------- RingCentral: reply + to requests ----------
 
 /// Watches RingCentral notifications. A request -> click it (opens that chat) -> + and Enter.
@@ -737,7 +910,7 @@ fn toggle_main(app: &AppHandle) {
 }
 
 const BAR_H: f64 = 52.0;
-const PANEL_H: f64 = 280.0;
+const PANEL_H: f64 = 330.0;
 
 /// The small bar, or the bar with its panel open.
 #[tauri::command]
@@ -975,6 +1148,8 @@ pub fn run_app() {
             step("sniper thread started");
             let h3 = handle.clone();
             let _ = thread::Builder::new().name("rc".into()).spawn(move || run_rc(h3));
+            let h4 = handle.clone();
+            let _ = thread::Builder::new().name("updates".into()).spawn(move || update_checks(h4));
 
             // Tray: the sniper keeps running when the window is closed
             let show_i = MenuItem::with_id(app, "show", "Show TLS", true, None::<&str>)?;
@@ -1043,7 +1218,7 @@ pub fn run_app() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_all, set_fastest, set_rc, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .invoke_handler(tauri::generate_handler![get_all, set_fastest, set_rc, check_update, install_update, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         step(&format!("couldn't start: {e}"));
