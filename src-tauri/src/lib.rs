@@ -704,36 +704,59 @@ fn update_checks(app: AppHandle) {
 // ---------- RingCentral: reply + to requests ----------
 
 /// Watches RingCentral notifications. A request -> click it (opens that chat) -> + and Enter.
-fn run_rc(app: AppHandle) {
-    let sh = app.state::<Arc<Shared>>().inner().clone();
-    let u = loop {
+/// What the two RC watchers share, so a request is answered once, by whichever saw it first.
+struct RcGate {
+    busy: Mutex<()>,                // one reply at a time
+    last: Mutex<Option<Instant>>,   // when the last + went out
+    replies: AtomicU64,             // count of replies, so each watcher notices the other's
+}
+
+impl RcGate {
+    fn gap_ok(&self) -> bool {
+        self.last.lock().unwrap().map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true)
+    }
+    fn done(&self) {
+        *self.last.lock().unwrap() = Some(Instant::now());
+        self.replies.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn uia_for_rc() -> win::Uia {
+    loop {
         match win::Uia::new() {
-            Ok(u) => break u,
+            Ok(u) => return u,
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
-    };
+    }
+}
+
+fn run_rc(app: AppHandle) {
+    let gate = Arc::new(RcGate { busy: Mutex::new(()), last: Mutex::new(None), replies: AtomicU64::new(0) });
+    {
+        // the backup watcher reads RingCentral's whole window, which is slow, so it gets its own
+        // thread and never holds up the notification watcher
+        let (app, gate) = (app.clone(), gate.clone());
+        thread::spawn(move || run_rc_window(app, gate));
+    }
+    run_rc_notes(app, gate);
+}
+
+/// Main way: the request notification. Checked about every 15 ms.
+fn run_rc_notes(app: AppHandle, gate: Arc<RcGate>) {
+    let sh = app.state::<Arc<Shared>>().inner().clone();
+    let u = uia_for_rc();
     // after a reply, wait until no request notification is showing, then take the next one
     // (same text or not: every request says "request")
     let mut armed = true;
     let mut last_note: Option<(String, (i32, i32))> = None; // the notification answered last
-    // RingCentral itself (backup for when no notification shows): texts seen so far, unread count
-    let mut ever: HashSet<String> = HashSet::new();
-    let mut base_ready = false;
-    let mut prev_unread = 0u32;
-    let mut rise_at: Option<Instant> = None;
-    let mut last_scan = Instant::now() - Duration::from_secs(5);
-    let mut absorb_only = false; // next read only takes in RingCentral's new state (after a notification reply)
     let mut noticed: HashMap<String, Instant> = HashMap::new(); // notifications written to the log
-    let mut last_reply: Option<Instant> = None;
+    let mut seen_replies = 0u64;
     let mut was_on = false;
     loop {
         let on = sh.settings.lock().unwrap().rc;
         if on != was_on {
             was_on = on;
             armed = true;
-            ever.clear();
-            base_ready = false;
-            rise_at = None;
             log(&app, if on { "--- RC replies ON" } else { "--- RC replies OFF" });
         }
         if !on {
@@ -741,15 +764,25 @@ fn run_rc(app: AppHandle) {
             continue;
         }
         noticed.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+        let scan_start = Instant::now();
         // every notification TLS can see goes in the log once, so a missed request can be explained
         let mut saw_now: Vec<String> = Vec::new();
         let found = u.rc_note(&is_request, &mut |d: String| saw_now.push(d));
+        let scan_ms = ms(scan_start.elapsed());
         for d in saw_now {
             if !noticed.contains_key(&d) {
                 noticed.insert(d.clone(), Instant::now());
                 log(&app, &format!("RC  sees: {}", d.chars().take(300).collect::<String>()));
             }
         }
+        // the backup just answered: the notification of that same request is already handled
+        let r = gate.replies.load(Ordering::SeqCst);
+        if r != seen_replies {
+            seen_replies = r;
+            armed = false;
+            last_note = found.as_ref().map(|n| (n.text.clone(), n.at));
+        }
+        let last_reply = *gate.last.lock().unwrap();
         match (&found, &last_note) {
             // the last request notification is gone: ready for the next one
             (None, _) => armed = true,
@@ -761,68 +794,90 @@ fn run_rc(app: AppHandle) {
         }
         if let Some(note) = found {
             // one reply per notification, and at most one reply every 2 seconds
-            if armed && last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
-                armed = false;
-                last_note = Some((note.text.clone(), note.at));
-                let t0 = Instant::now();
-                win::rc_open(&note);
-                let opened = t0.elapsed();
-                let short: String = note.text.chars().take(80).collect();
-                match u.rc_reply() {
-                    Ok(()) => {
-                        last_reply = Some(Instant::now());
-                        log(&app, &format!("RC  request seen -> opened in {} ms | + sent | total {} ms ({short})", ms(opened), ms(t0.elapsed())));
-                    }
-                    Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
-                }
-                // the backup must not answer this same request again
-                rise_at = None;
-                absorb_only = true;
-                last_scan = Instant::now() - Duration::from_secs(5);
-            }
-        }
-        // Backup: RingCentral's own chat list, twice a second. A request counts only when it is new
-        // AND RingCentral's unread count just went up, so scrolling past an old "request" does nothing.
-        if last_scan.elapsed() >= Duration::from_millis(200) {
-            last_scan = Instant::now();
-            if let Some(sc) = u.rc_scan() {
-                if sc.unread > prev_unread && !absorb_only {
-                    rise_at = Some(Instant::now());
-                }
-                prev_unread = sc.unread;
-                let fresh_request = sc.items.iter().find(|(n, _)| !ever.contains(n) && is_request(n));
-                let rising = rise_at.map(|t| t.elapsed() < Duration::from_secs(4)).unwrap_or(false);
-                let gap_ok = last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true);
-                let mut replied = false;
-                if let (true, false, true, true, Some((text, el))) = (base_ready, absorb_only, rising, gap_ok, fresh_request) {
-                    let t0 = Instant::now();
-                    let short: String = text.chars().take(80).collect();
-                    let opened = u.rc_open_item(sc.window, el);
-                    match opened.and_then(|_| u.rc_reply()) {
-                        Ok(()) => log(&app, &format!("RC  request in RingCentral -> + sent | total {} ms ({short})", ms(t0.elapsed()))),
-                        Err(e) => log(&app, &format!("RC  request in RingCentral, + not sent: {e} ({short})")),
-                    }
-                    last_reply = Some(Instant::now());
-                    rise_at = None;
-                    // and the notification of this same request must not be answered again
+            if armed && gate.gap_ok() {
+                if let Ok(_busy) = gate.busy.try_lock() {
                     armed = false;
-                    last_note = u.rc_note(&is_request, &mut |_| {}).map(|n| (n.text, n.at));
-                    replied = true;
+                    last_note = Some((note.text.clone(), note.at));
+                    let (before, was_front) = u.rc_before();
+                    let t0 = Instant::now();
+                    win::rc_open(&note);
+                    let clicked = ms(t0.elapsed());
+                    let short: String = note.text.chars().take(80).collect();
+                    match u.rc_reply(&before, was_front) {
+                        Ok(how) => log(&app, &format!("RC  request seen (found in {scan_ms} ms) -> clicked {clicked} ms | RingCentral {how} | + sent ({short})")),
+                        Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
+                    }
+                    gate.done();
+                    seen_replies = gate.replies.load(Ordering::SeqCst);
                 }
-                if ever.len() > 50_000 {
-                    ever.clear();
-                }
-                for (n, _) in &sc.items {
-                    ever.insert(n.clone());
-                }
-                if replied {
-                    last_scan = Instant::now() - Duration::from_secs(5); // re-read right away
-                }
-                base_ready = true;
-                absorb_only = false;
             }
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Backup: RingCentral's own chat list, 5 times a second. A request counts only when it is new
+/// AND RingCentral's unread count just went up, so scrolling past an old "request" does nothing.
+fn run_rc_window(app: AppHandle, gate: Arc<RcGate>) {
+    let sh = app.state::<Arc<Shared>>().inner().clone();
+    let u = uia_for_rc();
+    let mut ever: HashSet<String> = HashSet::new();
+    let mut base_ready = false;
+    let mut prev_unread = 0u32;
+    let mut rise_at: Option<Instant> = None;
+    let mut seen_replies = gate.replies.load(Ordering::SeqCst);
+    let mut was_on = false;
+    loop {
+        let on = sh.settings.lock().unwrap().rc;
+        if on != was_on {
+            was_on = on;
+            ever.clear();
+            base_ready = false;
+            rise_at = None;
+        }
+        if !on {
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let started = Instant::now();
+        if let Some(sc) = u.rc_scan() {
+            // the notification watcher just answered: only take in RingCentral's new state this time
+            let r = gate.replies.load(Ordering::SeqCst);
+            let absorb_only = r != seen_replies;
+            seen_replies = r;
+            if absorb_only {
+                rise_at = None;
+            } else if sc.unread > prev_unread {
+                rise_at = Some(Instant::now());
+            }
+            prev_unread = sc.unread;
+            let fresh_request = sc.items.iter().find(|(n, _)| !ever.contains(n) && is_request(n));
+            let rising = rise_at.map(|t| t.elapsed() < Duration::from_secs(4)).unwrap_or(false);
+            if let (true, false, true, Some((text, el))) = (base_ready, absorb_only, rising, fresh_request) {
+                if gate.gap_ok() {
+                    if let Ok(_busy) = gate.busy.try_lock() {
+                        let short: String = text.chars().take(80).collect();
+                        let (before, was_front) = u.rc_before();
+                        let t0 = Instant::now();
+                        match u.rc_open_item(sc.window, el).and_then(|_| u.rc_reply(&before, was_front)) {
+                            Ok(how) => log(&app, &format!("RC  request in RingCentral (read in {} ms) -> RingCentral {how} | + sent | total {} ms ({short})", ms(t0 - started), ms(t0.elapsed()))),
+                            Err(e) => log(&app, &format!("RC  request in RingCentral, + not sent: {e} ({short})")),
+                        }
+                        gate.done();
+                        seen_replies = gate.replies.load(Ordering::SeqCst);
+                        rise_at = None;
+                    }
+                }
+            }
+            if ever.len() > 50_000 {
+                ever.clear();
+            }
+            for (n, _) in &sc.items {
+                ever.insert(n.clone());
+            }
+            base_ready = true;
+        }
+        thread::sleep(Duration::from_millis(200u64.saturating_sub(started.elapsed().as_millis() as u64).max(20)));
     }
 }
 
