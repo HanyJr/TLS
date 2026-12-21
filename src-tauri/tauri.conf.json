@@ -23,7 +23,8 @@
         "shadow": false,
         "alwaysOnTop": true,
         "x": 40,
-        "y": 40
+        "y": 40,
+        "acceptFirstMouse": true
       },
       {
         "label": "pill",

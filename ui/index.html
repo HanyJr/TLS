@@ -49,7 +49,7 @@
 </head>
 <body>
 <div class="wrap" id="wrap">
-  <div class="bar" data-tauri-drag-region>
+  <div class="bar">
     <div class="info">
       <div class="top"><span class="dot" aria-hidden="true"></span><span id="state">TLS off</span></div>
       <span class="st" id="st" aria-live="polite">Alt + S in Chrome</span>
@@ -122,6 +122,11 @@
   }
   function openPanel(open) { $("panel").hidden = !open; $("more").setAttribute("aria-expanded", open); call("panel", { open }); if (open) paintLog(); }
 
+  // drag the bar from anywhere that isn't a button (also on the first click on a Mac)
+  document.querySelector(".bar").addEventListener("mousedown", e => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    try { T && T.window.getCurrentWindow().startDragging(); } catch {}
+  });
   $("power").addEventListener("click", () => call("toggle"));
   $("fast").addEventListener("click", async () => { const f = $("fast").getAttribute("aria-pressed") !== "true"; setFast(f); try { await call("set_fastest", { on: f }); } catch { setFast(!f); } });
   $("hideBtn").addEventListener("click", () => call("hide"));
