@@ -1,7 +1,7 @@
 [package]
-name = "tapline-sniper"
+name = "tls"
 version = "1.0.0"
-description = "Tapline Sniper - presses New leads the moment it turns yellow, then Confirm"
+description = "TLS - presses New leads the moment it turns yellow, then Confirm"
 authors = ["HanyJr"]
 edition = "2021"
 

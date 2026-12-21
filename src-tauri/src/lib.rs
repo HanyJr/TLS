@@ -1,7 +1,7 @@
-//! Tapline Sniper: LeadSniper.ahk (v2.1, fast mode) as an app.
+//! TLS (Tapline Sniper): LeadSniper.ahk (v2.1, fast mode) as an app.
 //!
 //! On / off: Alt + S while Chrome is the active window (or the On button). A small note shows
-//!           bottom-left of Chrome for 1.5 s: "Sniper on" / "Sniper off".
+//!           bottom-left of Chrome for 1.5 s: "TLS on" / "TLS off".
 //! Check:    Alt + Shift + S shows what the app can see (or the Check button).
 //!
 //! When the "New leads" button turns yellow: one click, a short 250–400 ms wait, then Confirm
@@ -533,7 +533,7 @@ fn run_sniper(app: AppHandle, rx: Receiver<Cmd>) {
             let _ = app.emit("note", e);
             // still drain commands so the buttons answer
             while let Ok(_cmd) = rx.recv() {
-                let _ = app.emit("note", "Tapline Sniper works on Windows only.");
+                let _ = app.emit("note", "TLS works on Windows only.");
             }
             return;
         }
@@ -627,10 +627,10 @@ fn notify(app: &AppHandle, on: bool, chrome: isize) {
 fn tray_state(app: &AppHandle, on: bool) {
     let sh = app.state::<Arc<Shared>>();
     if let Some(item) = sh.tray_item.lock().unwrap().as_ref() {
-        let _ = item.set_text(if on { "Turn Sniper off" } else { "Turn Sniper on" });
+        let _ = item.set_text(if on { "Turn TLS off" } else { "Turn TLS on" });
     }
     if let Some(t) = app.tray_by_id("main") {
-        let _ = t.set_tooltip(Some(format!("Tapline Sniper ({})", if on { "on" } else { "off" })));
+        let _ = t.set_tooltip(Some(format!("TLS ({})", if on { "on" } else { "off" })));
     }
 }
 
@@ -794,8 +794,8 @@ pub fn run_app() {
             thread::spawn(move || run_sniper(h2, rx));
 
             // Tray: the sniper keeps running when the window is closed
-            let show_i = MenuItem::with_id(app, "show", "Show Tapline Sniper", true, None::<&str>)?;
-            let on_i = MenuItem::with_id(app, "toggle", "Turn Sniper on", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Show TLS", true, None::<&str>)?;
+            let on_i = MenuItem::with_id(app, "toggle", "Turn TLS on", true, None::<&str>)?;
             let check_i = MenuItem::with_id(app, "check", "Check the page", true, None::<&str>)?;
             let log_i = MenuItem::with_id(app, "log", "Show log file", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
@@ -804,7 +804,7 @@ pub fn run_app() {
             *shared.tray_item.lock().unwrap() = Some(on_i.clone());
             let mut tray = TrayIconBuilder::with_id("main")
                 .menu(&menu)
-                .tooltip("Tapline Sniper (off)")
+                .tooltip("TLS (off)")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main(app),
@@ -851,5 +851,5 @@ pub fn run_app() {
         })
         .invoke_handler(tauri::generate_handler![get_all, set_fastest, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!())
-        .expect("error while running Tapline Sniper");
+        .expect("error while running TLS");
 }

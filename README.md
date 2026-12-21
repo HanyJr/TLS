@@ -1,4 +1,4 @@
-# Tapline Sniper
+# TLS (Tapline Sniper)
 
 LeadSniper.ahk (v2.1, fast mode) as a small Windows app. No spot to pick: it finds the
 **New leads** button by itself through Windows UI Automation and watches its colour.

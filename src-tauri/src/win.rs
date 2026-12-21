@@ -395,7 +395,7 @@ mod imp {
     #![allow(dead_code)]
     use std::sync::mpsc::Sender;
     pub type El = ();
-    pub const UNSUPPORTED: &str = "Tapline Sniper works on Windows only.";
+    pub const UNSUPPORTED: &str = "TLS works on Windows only.";
     #[derive(Debug, Clone, Copy)]
     pub enum Hot {
         Toggle(isize),

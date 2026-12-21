@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Tapline Sniper</title>
+<title>TLS</title>
 <style>
   :root { --bg: #0e1b2c; --raised: #15263c; --control: #1e334f; --border: rgba(169,182,198,.22); --text: #e7ecf2; --muted: #a9b6c6;
     --accent: #d4a84b; --accent-hover: #e0b85c; --on-accent: #0a1422; --danger: #f08a7e; --ok: #6fd3a0; --live: #ff5b2e; --focus: #e0b85c;
@@ -51,11 +51,11 @@
 <div class="wrap" id="wrap">
   <div class="bar" data-tauri-drag-region>
     <div class="info">
-      <div class="top"><span class="dot" aria-hidden="true"></span><span id="state">Sniper off</span></div>
+      <div class="top"><span class="dot" aria-hidden="true"></span><span id="state">TLS off</span></div>
       <span class="st" id="st" aria-live="polite">Alt + S in Chrome</span>
     </div>
     <button class="ib" id="fast" type="button" aria-pressed="false" title="Fastest: press Confirm the moment it shows up, no wait">Fast</button>
-    <button class="ib" id="power" type="button" aria-label="Turn the sniper on">ON</button>
+    <button class="ib" id="power" type="button" aria-label="Turn TLS on">ON</button>
     <button class="ib ghost" id="more" type="button" aria-expanded="false" aria-controls="panel" aria-label="Check and log" title="Check and log"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
     <button class="ib ghost" id="hideBtn" type="button" aria-label="Hide to the tray" title="Hide to the tray (keeps running)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg></button>
   </div>
@@ -94,9 +94,9 @@
   const idle = () => hotkeys ? "Alt + S in Chrome" : "Press ON on the leads page";
   function setState(on, win) {
     $("wrap").classList.toggle("on", on);
-    $("state").textContent = on ? "Sniper on" : "Sniper off";
+    $("state").textContent = on ? "TLS on" : "TLS off";
     $("power").textContent = on ? "OFF" : "ON";
-    $("power").setAttribute("aria-label", on ? "Turn the sniper off" : "Turn the sniper on");
+    $("power").setAttribute("aria-label", on ? "Turn TLS off" : "Turn TLS on");
     if (on) status(win ? `Watching · ${win}` : "Watching New leads");
     else if (!lastShot) status(idle());
   }

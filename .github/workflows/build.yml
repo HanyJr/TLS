@@ -1,4 +1,4 @@
-name: Build Tapline Sniper (Windows)
+name: Build TLS (Windows)
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Tapline Sniper v__VERSION__"
+          releaseName: "TLS v__VERSION__"
           releaseBody: "Download the -setup.exe, install, then press Alt + S in Chrome on the leads page."
           releaseDraft: false
           prerelease: false
@@ -46,5 +46,5 @@ jobs:
           FILE=$(find src-tauri/target -path '*bundle/nsis/*-setup.exe' | head -1)
           [ -n "$FILE" ] || { echo "No installer found"; exit 1; }
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          cp "$FILE" Tapline-Sniper-Setup.exe
-          gh release upload "v$VERSION" Tapline-Sniper-Setup.exe --clobber --repo "${{ github.repository }}"
+          cp "$FILE" TLS-Setup.exe
+          gh release upload "v$VERSION" TLS-Setup.exe --clobber --repo "${{ github.repository }}"
