@@ -400,16 +400,26 @@ mod imp {
             let editable = |e: &UIElement| matches!(e.get_control_type(), Ok(ControlType::Edit) | Ok(ControlType::Document));
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
             let mut rc_window = 0isize;
+            let mut rc_since: Option<std::time::Instant> = None;
             while std::time::Instant::now() < deadline {
                 let fg = foreground();
                 if exe_of(fg) == "ringcentral.exe" {
                     rc_window = fg;
+                    let since = *rc_since.get_or_insert_with(std::time::Instant::now);
                     if let Ok(f) = self.a.get_focused_element() {
                         if editable(&f) {
                             type_plus_enter();
                             return Ok(());
                         }
                     }
+                    // RingCentral hides its page from UI Automation, but opening a chat from a
+                    // notification puts the cursor in the message box: give the chat a moment, then type
+                    if since.elapsed() >= std::time::Duration::from_millis(350) {
+                        type_plus_enter();
+                        return Ok(());
+                    }
+                } else {
+                    rc_since = None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -1046,15 +1056,24 @@ mod imp {
             let editable = |role: &str| matches!(role, "AXTextArea" | "AXTextField");
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
             let mut rc_pid = 0isize;
+            let mut rc_since: Option<std::time::Instant> = None;
             while std::time::Instant::now() < deadline {
                 if let Some(p) = rc_front() {
                     rc_pid = p;
+                    let since = *rc_since.get_or_insert_with(std::time::Instant::now);
                     if let Some(f) = app(p).and_then(|a| a.el("AXFocusedUIElement")) {
                         if f.text("AXRole").map(|r| editable(&r)).unwrap_or(false) {
                             type_plus_enter();
                             return Ok(());
                         }
                     }
+                    // opening a chat from its notification puts the cursor in the message box
+                    if since.elapsed() >= std::time::Duration::from_millis(350) {
+                        type_plus_enter();
+                        return Ok(());
+                    }
+                } else {
+                    rc_since = None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
