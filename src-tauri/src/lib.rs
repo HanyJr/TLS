@@ -949,6 +949,15 @@ pub fn run_app() {
             if let Some(p) = app.get_webview_window("pill") {
                 let _ = p.set_ignore_cursor_events(true); // click-through
             }
+            // Mac: the bar and the note float over a full-screen Chrome, on every desktop
+            #[cfg(target_os = "macos")]
+            for label in ["main", "pill"] {
+                if let Some(w) = app.get_webview_window(label) {
+                    if let Ok(ns) = w.ns_window() {
+                        win::float_everywhere(ns);
+                    }
+                }
+            }
             step("window ready");
             Ok(())
         })

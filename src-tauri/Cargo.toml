@@ -1,6 +1,6 @@
 [package]
 name = "tls"
-version = "1.0.3"
+version = "1.0.4"
 description = "TLS - presses New leads the moment it turns yellow, then Confirm"
 authors = ["HanyJr"]
 edition = "2021"

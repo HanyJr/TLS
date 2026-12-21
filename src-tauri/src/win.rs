@@ -517,6 +517,27 @@ mod imp {
         }
     }
 
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const std::ffi::c_char) -> Ref;
+        fn objc_msgSend();
+    }
+
+    /// Show this window over every app, also over a full-screen Chrome, on every desktop.
+    pub fn float_everywhere(ns_window: *mut c_void) {
+        if ns_window.is_null() {
+            return;
+        }
+        unsafe {
+            let set_behavior: extern "C" fn(*mut c_void, Ref, usize) = std::mem::transmute(objc_msgSend as *const ());
+            let set_level: extern "C" fn(*mut c_void, Ref, isize) = std::mem::transmute(objc_msgSend as *const ());
+            // can join all spaces (1) + full-screen auxiliary (256) + stationary (16)
+            set_behavior(ns_window, sel_registerName(c"setCollectionBehavior:".as_ptr()), 1 | 16 | 256);
+            // status-bar level: above normal and floating windows
+            set_level(ns_window, sel_registerName(c"setLevel:".as_ptr()), 25);
+        }
+    }
+
     pub fn trusted() -> bool {
         unsafe { AXIsProcessTrusted() != 0 }
     }
@@ -630,21 +651,15 @@ mod imp {
             None => true, // no window to look at
         }
     }
-    pub fn foreground() -> isize {
-        system().and_then(|s| s.el("AXFocusedApplication")).and_then(|a| a.pid()).unwrap_or(0) as isize
-    }
-    /// Google Chrome (ahk_exe chrome.exe on Windows).
-    pub fn is_chrome(pid: isize) -> bool {
-        app(pid).and_then(|a| a.text("AXTitle")).map(|t| t.starts_with("Google Chrome")).unwrap_or(false)
-    }
-    fn app_pids() -> Vec<isize> {
+    /// Visible normal windows, front to back: (owner pid, owner app name). Needs no permission.
+    fn window_owners() -> Vec<(isize, String)> {
         let mut out = Vec::new();
         unsafe {
             let list = Cf(CGWindowListCopyWindowInfo(1 | 16, 0));
             if list.0.is_null() {
                 return out;
             }
-            let (k_pid, k_layer) = (cfs("kCGWindowOwnerPID"), cfs("kCGWindowLayer"));
+            let (k_pid, k_layer, k_name) = (cfs("kCGWindowOwnerPID"), cfs("kCGWindowLayer"), cfs("kCGWindowOwnerName"));
             for i in 0..CFArrayGetCount(list.0) {
                 let d = CFArrayGetValueAtIndex(list.0, i);
                 let num = |k: &Cf| {
@@ -655,22 +670,35 @@ mod imp {
                 if num(&k_layer) != Some(0) {
                     continue;
                 }
-                if let Some(pid) = num(&k_pid).map(|n| n as isize) {
-                    if !out.contains(&pid) {
-                        out.push(pid);
-                    }
+                if let Some(pid) = num(&k_pid) {
+                    let name = string_of(CFDictionaryGetValue(d, k_name.0)).unwrap_or_default();
+                    out.push((pid as isize, name));
                 }
             }
         }
         out
     }
+    pub fn foreground() -> isize {
+        // Accessibility knows the focused app; without it, the app owning the front-most window
+        if let Some(p) = system().and_then(|s| s.el("AXFocusedApplication")).and_then(|a| a.pid()) {
+            return p as isize;
+        }
+        let me = std::process::id() as isize;
+        window_owners().into_iter().map(|(p, _)| p).find(|&p| p != me).unwrap_or(0)
+    }
+    /// Google Chrome (ahk_exe chrome.exe on Windows), by its app name.
+    pub fn is_chrome(pid: isize) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        if let Some((_, name)) = window_owners().into_iter().find(|(p, _)| *p == pid) {
+            return name.starts_with("Google Chrome");
+        }
+        app(pid).and_then(|a| a.text("AXTitle")).map(|t| t.starts_with("Google Chrome")).unwrap_or(false)
+    }
     /// The front-most Chrome (used by the window's own ON button).
     pub fn front_chrome() -> isize {
-        let fg = foreground();
-        if is_chrome(fg) {
-            return fg;
-        }
-        app_pids().into_iter().find(|&p| is_chrome(p)).unwrap_or(0)
+        window_owners().into_iter().find(|(_, n)| n.starts_with("Google Chrome")).map(|(p, _)| p).unwrap_or(0)
     }
     /// Ask Chrome to build its accessibility tree (WM_GETOBJECT on Windows).
     pub fn wake(pid: isize) {
