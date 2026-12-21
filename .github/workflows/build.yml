@@ -1,9 +1,9 @@
-name: Build TLS (Windows)
+name: Build TLS (Windows and Mac)
 
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -14,14 +14,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+    runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
@@ -33,9 +43,10 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "TLS v__VERSION__"
-          releaseBody: "Download the -setup.exe, install, then press Alt + S in Chrome on the leads page."
+          releaseBody: "Windows: TLS-Setup.exe. Mac: TLS-Mac.dmg. Open the leads page in Chrome and press Alt + S (Option + S on a Mac)."
           releaseDraft: false
           prerelease: false
+          args: ${{ matrix.args }}
 
       # The same installer under a name that never changes, for the download page
       - name: Upload with a fixed name
@@ -43,8 +54,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          FILE=$(find src-tauri/target -path '*bundle/nsis/*-setup.exe' | head -1)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            FILE=$(find src-tauri/target -path '*bundle/nsis/*-setup.exe' | head -1); NAME=TLS-Setup.exe
+          else
+            FILE=$(find src-tauri/target -path '*bundle/dmg/*.dmg' | head -1); NAME=TLS-Mac.dmg
+          fi
           [ -n "$FILE" ] || { echo "No installer found"; exit 1; }
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          cp "$FILE" TLS-Setup.exe
-          gh release upload "v$VERSION" TLS-Setup.exe --clobber --repo "${{ github.repository }}"
+          cp "$FILE" "$NAME"
+          gh release upload "v$VERSION" "$NAME" --clobber --repo "${{ github.repository }}"

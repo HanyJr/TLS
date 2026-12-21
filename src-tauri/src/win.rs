@@ -389,13 +389,641 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 mod imp {
-    //! Other systems: the sniper needs Windows UI Automation.
+    //! macOS: the Accessibility API (AXUIElement) in place of UI Automation, a CGEvent tap for
+    //! Option+S / Option+Shift+S (only while Chrome is in front), CGWindowListCreateImage for the
+    //! one-pixel colour read. Window handles are process ids here.
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::OnceLock;
+    type Ref = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Size {
+        w: f64,
+        h: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
+    #[repr(C)]
+    struct Range {
+        loc: isize,
+        len: isize,
+    }
+    #[repr(C)]
+    struct ArrayCallBacks {
+        _p: [usize; 5],
+    }
+    type TapCallback = extern "C" fn(proxy: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRetain(cf: Ref) -> Ref;
+        fn CFRelease(cf: Ref);
+        fn CFGetTypeID(cf: Ref) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFURLGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, len: isize, enc: u32, ext: u8) -> Ref;
+        fn CFStringGetLength(s: Ref) -> isize;
+        fn CFStringGetBytes(s: Ref, r: Range, enc: u32, loss: u8, ext: u8, buf: *mut u8, max: isize, used: *mut isize) -> isize;
+        fn CFArrayGetCount(a: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
+        fn CFArrayCreate(alloc: Ref, values: *const Ref, n: isize, cb: *const ArrayCallBacks) -> Ref;
+        fn CFBooleanGetValue(b: Ref) -> u8;
+        fn CFNumberGetValue(n: Ref, kind: isize, out: *mut c_void) -> u8;
+        fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
+        fn CFURLGetString(u: Ref) -> Ref;
+        fn CFDataGetBytePtr(d: Ref) -> *const u8;
+        fn CFDataGetLength(d: Ref) -> isize;
+        fn CFRunLoopGetCurrent() -> Ref;
+        fn CFRunLoopAddSource(rl: Ref, source: Ref, mode: Ref);
+        fn CFRunLoopRun();
+        fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
+        static kCFTypeArrayCallBacks: ArrayCallBacks;
+        static kCFBooleanTrue: Ref;
+        static kCFRunLoopCommonModes: Ref;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementCreateApplication(pid: i32) -> Ref;
+        fn AXUIElementCreateSystemWide() -> Ref;
+        fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
+        fn AXUIElementCopyMultipleAttributeValues(el: Ref, attrs: Ref, opts: u32, out: *mut Ref) -> i32;
+        fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, v: Ref) -> i32;
+        fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
+        fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
+        fn AXUIElementGetPid(el: Ref, pid: *mut i32) -> i32;
+        fn AXUIElementSetMessagingTimeout(el: Ref, secs: f32) -> i32;
+        fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> u8;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(opt: u32, rel: u32) -> Ref;
+        fn CGWindowListCreateImage(rect: Rect, list: u32, window: u32, image: u32) -> Ref;
+        fn CGImageGetDataProvider(img: Ref) -> Ref;
+        fn CGDataProviderCopyData(p: Ref) -> Ref;
+        fn CGImageGetBitsPerPixel(img: Ref) -> usize;
+        fn CGImageGetBitmapInfo(img: Ref) -> u32;
+        fn CGImageGetAlphaInfo(img: Ref) -> u32;
+        fn CGEventCreateKeyboardEvent(src: Ref, key: u16, down: bool) -> Ref;
+        fn CGEventCreateMouseEvent(src: Ref, kind: u32, at: Point, button: u32) -> Ref;
+        fn CGEventPost(tap: u32, ev: Ref);
+        fn CGEventPostToPid(pid: i32, ev: Ref);
+        fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, cb: TapCallback, info: *mut c_void) -> Ref;
+        fn CGEventTapEnable(tap: Ref, on: bool);
+        fn CGEventGetIntegerValueField(ev: Ref, field: u32) -> i64;
+        fn CGEventGetFlags(ev: Ref) -> u64;
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+
+    struct Cf(Ref);
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) }
+            }
+        }
+    }
+    fn cfs(s: &str) -> Cf {
+        Cf(unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, UTF8, 0) })
+    }
+    fn string_of(r: Ref) -> Option<String> {
+        unsafe {
+            if r.is_null() || CFGetTypeID(r) != CFStringGetTypeID() {
+                return None;
+            }
+            let n = CFStringGetLength(r);
+            let mut need = 0isize;
+            CFStringGetBytes(r, Range { loc: 0, len: n }, UTF8, b'?', 0, std::ptr::null_mut(), 0, &mut need);
+            let mut buf = vec![0u8; need.max(0) as usize];
+            let mut used = 0isize;
+            CFStringGetBytes(r, Range { loc: 0, len: n }, UTF8, b'?', 0, buf.as_mut_ptr(), need, &mut used);
+            buf.truncate(used.max(0) as usize);
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+    }
+
+    /// An element in another app (a button, the web page, a text).
+    pub struct AxEl(Ref);
+    unsafe impl Send for AxEl {}
+    unsafe impl Sync for AxEl {}
+    impl Clone for AxEl {
+        fn clone(&self) -> Self {
+            AxEl(unsafe { CFRetain(self.0) })
+        }
+    }
+    impl Drop for AxEl {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+    impl AxEl {
+        fn own(r: Ref) -> Option<AxEl> {
+            (!r.is_null()).then(|| AxEl(r))
+        }
+        fn borrow(r: Ref) -> Option<AxEl> {
+            (!r.is_null()).then(|| AxEl(unsafe { CFRetain(r) }))
+        }
+        fn attr(&self, name: &str) -> Option<Cf> {
+            let a = cfs(name);
+            let mut out: Ref = std::ptr::null();
+            let err = unsafe { AXUIElementCopyAttributeValue(self.0, a.0, &mut out) };
+            (err == 0 && !out.is_null()).then(|| Cf(out))
+        }
+        fn text(&self, name: &str) -> Option<String> {
+            self.attr(name).and_then(|v| string_of(v.0))
+        }
+        fn flag(&self, name: &str) -> Option<bool> {
+            let v = self.attr(name)?;
+            unsafe { (CFGetTypeID(v.0) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v.0) != 0) }
+        }
+        fn el(&self, name: &str) -> Option<AxEl> {
+            let v = self.attr(name)?;
+            AxEl::borrow(v.0)
+        }
+        fn pid(&self) -> Option<i32> {
+            let mut pid = 0;
+            (unsafe { AXUIElementGetPid(self.0, &mut pid) } == 0).then_some(pid)
+        }
+    }
+    pub type El = AxEl;
+
+    fn app(pid: isize) -> Option<AxEl> {
+        if pid <= 0 {
+            return None;
+        }
+        let a = AxEl::own(unsafe { AXUIElementCreateApplication(pid as i32) })?;
+        unsafe { AXUIElementSetMessagingTimeout(a.0, 0.5) };
+        Some(a)
+    }
+    fn system() -> Option<AxEl> {
+        AxEl::own(unsafe { AXUIElementCreateSystemWide() })
+    }
+    /// The window the user sees: the focused one, else the main one.
+    fn front_window(pid: isize) -> Option<AxEl> {
+        let a = app(pid)?;
+        a.el("AXFocusedWindow").or_else(|| a.el("AXMainWindow"))
+    }
+
+    // ------------------------------------------------------------ windows (apps)
+
+    pub fn title(pid: isize) -> String {
+        front_window(pid).and_then(|w| w.text("AXTitle")).unwrap_or_default()
+    }
+    pub fn exists(pid: isize) -> bool {
+        app(pid).and_then(|a| a.text("AXRole")).is_some()
+    }
+    pub fn minimized(pid: isize) -> bool {
+        match front_window(pid) {
+            Some(w) => w.flag("AXMinimized") == Some(true),
+            None => true, // no window to look at
+        }
+    }
+    pub fn foreground() -> isize {
+        system().and_then(|s| s.el("AXFocusedApplication")).and_then(|a| a.pid()).unwrap_or(0) as isize
+    }
+    /// Google Chrome (ahk_exe chrome.exe on Windows).
+    pub fn is_chrome(pid: isize) -> bool {
+        app(pid).and_then(|a| a.text("AXTitle")).map(|t| t.starts_with("Google Chrome")).unwrap_or(false)
+    }
+    fn app_pids() -> Vec<isize> {
+        let mut out = Vec::new();
+        unsafe {
+            let list = Cf(CGWindowListCopyWindowInfo(1 | 16, 0));
+            if list.0.is_null() {
+                return out;
+            }
+            let (k_pid, k_layer) = (cfs("kCGWindowOwnerPID"), cfs("kCGWindowLayer"));
+            for i in 0..CFArrayGetCount(list.0) {
+                let d = CFArrayGetValueAtIndex(list.0, i);
+                let num = |k: &Cf| {
+                    let v = CFDictionaryGetValue(d, k.0);
+                    let mut n: i64 = 0;
+                    (!v.is_null() && CFNumberGetValue(v, 4, &mut n as *mut i64 as *mut c_void) != 0).then_some(n)
+                };
+                if num(&k_layer) != Some(0) {
+                    continue;
+                }
+                if let Some(pid) = num(&k_pid).map(|n| n as isize) {
+                    if !out.contains(&pid) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// The front-most Chrome (used by the window's own ON button).
+    pub fn front_chrome() -> isize {
+        let fg = foreground();
+        if is_chrome(fg) {
+            return fg;
+        }
+        app_pids().into_iter().find(|&p| is_chrome(p)).unwrap_or(0)
+    }
+    /// Ask Chrome to build its accessibility tree (WM_GETOBJECT on Windows).
+    pub fn wake(pid: isize) {
+        if let Some(a) = app(pid) {
+            let k = cfs("AXManualAccessibility");
+            unsafe { AXUIElementSetAttributeValue(a.0, k.0, kCFBooleanTrue) };
+        }
+    }
+    /// Is the point really showing Chrome (not covered by another window)?
+    pub fn point_is(pid: isize, x: i32, y: i32) -> bool {
+        let Some(sys) = system() else { return false };
+        let mut out: Ref = std::ptr::null();
+        if unsafe { AXUIElementCopyElementAtPosition(sys.0, x as f32, y as f32, &mut out) } != 0 {
+            return false;
+        }
+        AxEl::own(out).and_then(|e| e.pid()) == Some(pid as i32)
+    }
+    pub fn window_rect(pid: isize) -> Option<(i32, i32, i32, i32)> {
+        front_window(pid).and_then(|w| rect(&w))
+    }
+
+    /// PixelGetColor, as 0xRRGGBB (needs Screen Recording permission).
+    pub fn pixel(x: i32, y: i32) -> Option<u32> {
+        unsafe {
+            let img = Cf(CGWindowListCreateImage(Rect { origin: Point { x: x as f64, y: y as f64 }, size: Size { w: 1.0, h: 1.0 } }, 1, 0, 0));
+            if img.0.is_null() || CGImageGetBitsPerPixel(img.0) != 32 {
+                return None;
+            }
+            let prov = CGImageGetDataProvider(img.0);
+            if prov.is_null() {
+                return None;
+            }
+            let data = Cf(CGDataProviderCopyData(prov));
+            if data.0.is_null() || CFDataGetLength(data.0) < 4 {
+                return None;
+            }
+            let p = std::slice::from_raw_parts(CFDataGetBytePtr(data.0), 4);
+            let little = (CGImageGetBitmapInfo(img.0) & 0x7000) == 0x2000;
+            let first = matches!(CGImageGetAlphaInfo(img.0), 2 | 4 | 6);
+            let (r, g, b) = match (little, first) {
+                (true, true) => (p[2], p[1], p[0]),
+                (true, false) => (p[3], p[2], p[1]),
+                (false, true) => (p[1], p[2], p[3]),
+                (false, false) => (p[0], p[1], p[2]),
+            };
+            Some(((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+        }
+    }
+
+    fn key(down: bool) -> Cf {
+        Cf(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 36, down) }) // 36 = Return
+    }
+    pub fn send_enter() {
+        for d in [true, false] {
+            let e = key(d);
+            if !e.0.is_null() {
+                unsafe { CGEventPost(0, e.0) };
+            }
+        }
+    }
+    pub fn post_enter(pid: isize) {
+        for d in [true, false] {
+            let e = key(d);
+            if !e.0.is_null() {
+                unsafe { CGEventPostToPid(pid as i32, e.0) };
+            }
+        }
+    }
+    fn mouse_click(x: f64, y: f64) {
+        for kind in [1u32, 2] {
+            let e = Cf(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, Point { x, y }, 0) });
+            if !e.0.is_null() {
+                unsafe { CGEventPost(0, e.0) };
+            }
+        }
+    }
+    pub fn fine_timer(_on: bool) {}
+    #[allow(dead_code)]
+    pub fn show_no_activate(_h: isize, _x: i32, _y: i32) {}
+    #[allow(dead_code)]
+    pub fn hide(_h: isize) {}
+
+    // ------------------------------------------------------------ Option+S / Option+Shift+S
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Hot {
+        Toggle(isize),
+        Check(isize),
+    }
+    static HOT: OnceLock<Sender<Hot>> = OnceLock::new();
+    static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static SWALLOWED: AtomicBool = AtomicBool::new(false);
+    const KEY_S: i64 = 1;
+    const ALT: u64 = 0x0008_0000;
+    const SHIFT: u64 = 0x0002_0000;
+    const CTRL: u64 = 0x0004_0000;
+    const CMD: u64 = 0x0010_0000;
+
+    extern "C" fn tap_cb(_proxy: Ref, kind: u32, event: Ref, _info: *mut c_void) -> Ref {
+        unsafe {
+            // the system switches a slow tap off: switch it back on
+            if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
+                let t = TAP.load(Ordering::SeqCst);
+                if !t.is_null() {
+                    CGEventTapEnable(t, true);
+                }
+                return event;
+            }
+            if CGEventGetIntegerValueField(event, 9) != KEY_S {
+                return event;
+            }
+            if kind == 11 {
+                // key up of a swallowed S
+                return if SWALLOWED.swap(false, Ordering::SeqCst) { std::ptr::null() } else { event };
+            }
+            if kind != 10 {
+                return event;
+            }
+            let flags = CGEventGetFlags(event);
+            if flags & ALT == 0 || flags & (CTRL | CMD) != 0 {
+                return event;
+            }
+            if CGEventGetIntegerValueField(event, 8) != 0 || SWALLOWED.load(Ordering::SeqCst) {
+                return if SWALLOWED.load(Ordering::SeqCst) { std::ptr::null() } else { event }; // key-repeat while held
+            }
+            let fg = foreground();
+            if !is_chrome(fg) {
+                return event; // other apps get Option+S as normal
+            }
+            SWALLOWED.store(true, Ordering::SeqCst);
+            if let Some(tx) = HOT.get() {
+                let _ = tx.send(if flags & SHIFT != 0 { Hot::Check(fg) } else { Hot::Toggle(fg) });
+            }
+            std::ptr::null()
+        }
+    }
+
+    pub fn start_hotkeys(tx: Sender<Hot>) -> Result<(), String> {
+        if unsafe { AXIsProcessTrusted() } == 0 {
+            return Err("Allow TLS in System Settings, Privacy & Security, Accessibility, then reopen it.".into());
+        }
+        HOT.set(tx).map_err(|_| "already started".to_string())?;
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            // session tap, head insert, active (can swallow), key down + key up
+            let tap = CGEventTapCreate(1, 0, 0, (1 << 10) | (1 << 11), tap_cb, std::ptr::null_mut());
+            let _ = ok_tx.send(!tap.is_null());
+            if tap.is_null() {
+                return;
+            }
+            TAP.store(tap as *mut c_void, Ordering::SeqCst);
+            let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            CFRunLoopRun();
+        });
+        match ok_rx.recv() {
+            Ok(true) => Ok(()),
+            _ => Err("Option + S couldn't be set up. Allow TLS under Accessibility, or use the ON button.".into()),
+        }
+    }
+
+    // ------------------------------------------------------------ the page
+
+    pub fn rect(el: &AxEl) -> Option<(i32, i32, i32, i32)> {
+        let mut p = Point::default();
+        let mut s = Size::default();
+        unsafe {
+            let pv = el.attr("AXPosition")?;
+            let sv = el.attr("AXSize")?;
+            if AXValueGetValue(pv.0, 1, &mut p as *mut Point as *mut c_void) == 0 || AXValueGetValue(sv.0, 2, &mut s as *mut Size as *mut c_void) == 0 {
+                return None;
+            }
+        }
+        Some((p.x.round() as i32, p.y.round() as i32, (p.x + s.w).round() as i32, (p.y + s.h).round() as i32))
+    }
+    pub fn name(el: &AxEl) -> String {
+        ["AXTitle", "AXDescription", "AXValue"].iter().filter_map(|a| el.text(a)).find(|t| !t.is_empty()).unwrap_or_default()
+    }
+    pub fn enabled(el: &AxEl) -> bool {
+        el.flag("AXEnabled") != Some(false)
+    }
+    pub fn usable(el: &AxEl) -> bool {
+        enabled(el) && rect(el).map(|r| r.2 > r.0 && r.3 > r.1).unwrap_or(false)
+    }
+    /// Element.Click(): the press action, else a real click in its middle.
+    pub fn click(el: &AxEl) -> Result<(), String> {
+        let a = cfs("AXPress");
+        if unsafe { AXUIElementPerformAction(el.0, a.0) } == 0 {
+            return Ok(());
+        }
+        let (l, t, r, b) = rect(el).ok_or("the button has no position")?;
+        mouse_click((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+        Ok(())
+    }
+
+    const NODE_LIMIT: usize = 15_000;
+
+    struct Node {
+        role: String,
+        words: Vec<String>,
+        classes: Vec<String>,
+        kids: Vec<AxEl>,
+    }
+
+    pub struct Uia {
+        keys: Cf, // [AXRole, AXTitle, AXDescription, AXValue, AXChildren, AXDOMClassList]
+    }
+
+    impl Uia {
+        pub fn new() -> Result<Uia, String> {
+            if unsafe { AXIsProcessTrusted() } == 0 {
+                return Err("Allow TLS in System Settings, Privacy & Security, Accessibility.".into());
+            }
+            let names = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXChildren", "AXDOMClassList"].map(cfs);
+            let refs: Vec<Ref> = names.iter().map(|c| c.0).collect();
+            let keys = Cf(unsafe { CFArrayCreate(std::ptr::null(), refs.as_ptr(), refs.len() as isize, &kCFTypeArrayCallBacks) });
+            if keys.0.is_null() {
+                return Err("macOS Accessibility isn't available".into());
+            }
+            Ok(Uia { keys })
+        }
+
+        fn node(&self, el: &AxEl) -> Option<Node> {
+            let mut out: Ref = std::ptr::null();
+            if unsafe { AXUIElementCopyMultipleAttributeValues(el.0, self.keys.0, 0, &mut out) } != 0 || out.is_null() {
+                return None;
+            }
+            let vals = Cf(out);
+            unsafe {
+                let n = CFArrayGetCount(vals.0);
+                let get = |i: isize| if i < n { CFArrayGetValueAtIndex(vals.0, i) } else { std::ptr::null() };
+                let strings = |r: Ref| -> Vec<String> {
+                    if r.is_null() || CFGetTypeID(r) != CFArrayGetTypeID() {
+                        return vec![];
+                    }
+                    (0..CFArrayGetCount(r)).filter_map(|i| string_of(CFArrayGetValueAtIndex(r, i))).collect()
+                };
+                let mut kids = Vec::new();
+                let ch = get(4);
+                if !ch.is_null() && CFGetTypeID(ch) == CFArrayGetTypeID() {
+                    for i in 0..CFArrayGetCount(ch) {
+                        if let Some(k) = AxEl::borrow(CFArrayGetValueAtIndex(ch, i)) {
+                            kids.push(k);
+                        }
+                    }
+                }
+                Some(Node {
+                    role: string_of(get(0)).unwrap_or_default(),
+                    words: (1..4).filter_map(|i| string_of(get(i))).filter(|s| !s.is_empty()).collect(),
+                    classes: strings(get(5)),
+                    kids,
+                })
+            }
+        }
+
+        /// Walk from `root`. `hit` returns Some(stop?) to collect: true stops the walk.
+        fn walk(&self, root: &AxEl, last_first: bool, mut visit: impl FnMut(&AxEl, &Node) -> Step) {
+            let mut stack = vec![root.clone()];
+            let mut seen = 0usize;
+            while let Some(el) = stack.pop() {
+                seen += 1;
+                if seen > NODE_LIMIT {
+                    return;
+                }
+                let Some(node) = self.node(&el) else { continue };
+                match visit(&el, &node) {
+                    Step::Stop => return,
+                    Step::Skip => continue,
+                    Step::Go => {}
+                }
+                if last_first {
+                    stack.extend(node.kids);
+                } else {
+                    stack.extend(node.kids.into_iter().rev());
+                }
+            }
+        }
+
+        /// The web page: root.ElementExist({Type: "Document"}) is the AXWebArea on a Mac.
+        pub fn doc(&self, pid: isize) -> Option<AxEl> {
+            let w = front_window(pid)?;
+            let mut found = None;
+            self.walk(&w, false, |el, n| {
+                if n.role == "AXWebArea" {
+                    found = Some(el.clone());
+                    Step::Stop
+                } else {
+                    Step::Go
+                }
+            });
+            found
+        }
+
+        pub fn url(&self, doc: &AxEl) -> String {
+            let Some(v) = doc.attr("AXURL") else { return String::new() };
+            unsafe {
+                if CFGetTypeID(v.0) == CFURLGetTypeID() {
+                    string_of(CFURLGetString(v.0)).unwrap_or_default()
+                } else {
+                    string_of(v.0).unwrap_or_default()
+                }
+            }
+        }
+
+        fn find_button(&self, doc: &AxEl, last_first: bool, matches: impl Fn(&str) -> bool) -> Option<AxEl> {
+            let mut found = None;
+            self.walk(doc, last_first, |el, n| {
+                if n.role == "AXButton" && n.words.iter().any(|w| matches(w)) {
+                    found = Some(el.clone());
+                    Step::Stop
+                } else {
+                    Step::Go
+                }
+            });
+            found
+        }
+
+        /// A button by name: `substring` = matchmode "Substring" (same case), otherwise the exact name.
+        pub fn button(&self, doc: &AxEl, text: &str, substring: bool) -> Option<AxEl> {
+            self.find_button(doc, false, |w| if substring { w.contains(text) } else { w == text })
+        }
+
+        /// FindLast(doc, {Type: "Button", Name: text}): exact name, searched from the end of the page.
+        pub fn button_last(&self, doc: &AxEl, text: &str) -> Option<AxEl> {
+            self.find_button(doc, true, |w| w == text)
+        }
+
+        /// The text of every element whose class contains `class` (Chrome shows classes as AXDOMClassList).
+        pub fn texts_by_class(&self, doc: &AxEl, class: &str) -> Vec<String> {
+            let mut boxes = Vec::new();
+            self.walk(doc, false, |el, n| {
+                if n.classes.iter().any(|c| c.contains(class)) {
+                    boxes.push(el.clone());
+                    Step::Skip
+                } else {
+                    Step::Go
+                }
+            });
+            boxes
+                .iter()
+                .map(|b| {
+                    let mut parts: Vec<String> = Vec::new();
+                    self.walk(b, false, |_, n| {
+                        if n.role == "AXStaticText" || n.kids.is_empty() {
+                            parts.extend(n.words.iter().cloned());
+                        }
+                        Step::Go
+                    });
+                    parts.dedup();
+                    parts.join(" ")
+                })
+                .filter(|t| !t.is_empty())
+                .collect()
+        }
+
+        /// Texts on the page that contain any of `parts` (any case).
+        pub fn texts_by_name(&self, doc: &AxEl, parts: &[&str]) -> Vec<String> {
+            let wants: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
+            let mut out = Vec::new();
+            self.walk(doc, false, |_, n| {
+                for w in &n.words {
+                    let low = w.to_lowercase();
+                    if wants.iter().any(|p| low.contains(p.as_str())) && !out.contains(w) {
+                        out.push(w.clone());
+                    }
+                }
+                Step::Go
+            });
+            out
+        }
+    }
+
+    enum Step {
+        Go,
+        Skip,
+        Stop,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod imp {
+    //! Other systems: the sniper needs Windows UI Automation or macOS Accessibility.
     #![allow(dead_code)]
     use std::sync::mpsc::Sender;
     pub type El = ();
-    pub const UNSUPPORTED: &str = "TLS works on Windows only.";
+    pub const UNSUPPORTED: &str = "TLS works on Windows and Mac.";
     #[derive(Debug, Clone, Copy)]
     pub enum Hot {
         Toggle(isize),

@@ -591,18 +591,26 @@ fn run_sniper(app: AppHandle, rx: Receiver<Cmd>) {
 fn notify(app: &AppHandle, on: bool, chrome: isize) {
     let Some(pill) = app.get_webview_window("pill") else { return };
     let _ = pill.emit("pill", on);
-    let scale = pill.scale_factor().unwrap_or(1.0);
-    let (x, y) = match win::window_rect(chrome) {
-        Some((l, _, _, b)) => (l + (16.0 * scale) as i32, b - ((58.0 + 30.0) * scale) as i32),
-        None => ((16.0 * scale) as i32, 600),
-    };
     #[cfg(target_os = "windows")]
-    if let Ok(h) = pill.hwnd() {
-        win::show_no_activate(h.0 as isize, x, y);
+    {
+        // Windows: physical pixels, shown without taking focus from Chrome
+        let scale = pill.scale_factor().unwrap_or(1.0);
+        let (x, y) = match win::window_rect(chrome) {
+            Some((l, _, _, b)) => (l + (16.0 * scale) as i32, b - ((58.0 + 30.0) * scale) as i32),
+            None => ((16.0 * scale) as i32, 600),
+        };
+        if let Ok(h) = pill.hwnd() {
+            win::show_no_activate(h.0 as isize, x, y);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = pill.set_position(tauri::PhysicalPosition::new(x, y));
+        // Mac: Chrome's window is in points, like logical positions
+        let (x, y) = match win::window_rect(chrome) {
+            Some((l, _, _, b)) => (l as f64 + 16.0, b as f64 - 58.0 - 30.0),
+            None => (16.0, 600.0),
+        };
+        let _ = pill.set_position(tauri::LogicalPosition::new(x, y));
         let _ = pill.show();
     }
     let sh = app.state::<Arc<Shared>>();
@@ -706,7 +714,7 @@ fn get_all(app: AppHandle) -> AllOut {
     AllOut {
         settings,
         active: sh.active.load(Ordering::SeqCst),
-        platform: if cfg!(target_os = "windows") { "win" } else { "other" },
+        platform: if cfg!(target_os = "windows") { "win" } else if cfg!(target_os = "macos") { "mac" } else { "other" },
         version: app.package_info().version.to_string(),
         hotkeys: HOTKEYS_OK.load(Ordering::SeqCst),
         log_path: sh.dir.join(LOG_NAME).display().to_string(),
@@ -764,6 +772,9 @@ pub fn run_app() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // Mac: no Dock icon, only the menu bar icon (stays hidden like on Windows)
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
             let settings: Settings = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let (tx, rx) = channel::<Cmd>();

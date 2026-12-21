@@ -66,7 +66,7 @@
     </div>
     <pre id="check" hidden tabindex="0" aria-label="Check result"></pre>
     <pre id="log" tabindex="0" aria-label="Log"></pre>
-    <span class="hint">Alt + S on / off · Alt + Shift + S check (in Chrome)</span>
+    <span class="hint" id="keysHint">Alt + S on / off · Alt + Shift + S check (in Chrome)</span>
   </div>
 </div>
 <script>
@@ -89,9 +89,9 @@
   const call = (c, a = {}) => T ? T.core.invoke(c, a) : mock[c](a);
   const on = (e, f) => T ? T.event.listen(e, f) : (handlers[e] = handlers[e] || []).push(f);
 
-  let lines = [], hotkeys = true, lastShot = "";
+  let lines = [], hotkeys = true, lastShot = "", K = "Alt";
   const status = (t, kind) => { $("st").textContent = t; $("st").className = "st" + (kind ? " " + kind : ""); };
-  const idle = () => hotkeys ? "Alt + S in Chrome" : "Press ON on the leads page";
+  const idle = () => hotkeys ? `${K} + S in Chrome` : "Press ON on the leads page";
   function setState(on, win) {
     $("wrap").classList.toggle("on", on);
     $("state").textContent = on ? "TLS on" : "TLS off";
@@ -135,9 +135,11 @@
   (async () => {
     const a = await call("get_all");
     hotkeys = a.hotkeys; setFast(!!(a.settings && a.settings.fastest));
+    if (a.platform === "mac") { K = "Option"; $("keysHint").textContent = "Option + S on / off · Option + Shift + S check (in Chrome)"; }
     lines = await call("read_log");
     setState(a.active);
-    if (a.platform !== "win" && a.platform !== "preview") status("Works on Windows", "err");
+    if (!["win", "mac", "preview"].includes(a.platform)) status("Works on Windows and Mac", "err");
+    else if (!hotkeys && a.platform === "mac") status("Allow TLS under Accessibility, then reopen", "err");
   })();
 }
 </script>
