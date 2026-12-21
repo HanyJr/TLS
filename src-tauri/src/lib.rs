@@ -822,26 +822,28 @@ pub fn run_app() {
             }
         }
     }));
+    // Settings are ready before any window opens: the window asks for them as soon as it loads,
+    // and on some PCs that happens before setup runs (that was the "state() called before manage()" crash).
+    let dir = report_dir();
+    let settings: Settings = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let (tx, rx) = channel::<Cmd>();
+    let shared = Arc::new(Shared {
+        dir,
+        settings: Mutex::new(settings),
+        active: AtomicBool::new(false),
+        pill_gen: AtomicU64::new(0),
+        tx: Mutex::new(Some(tx.clone())),
+        tray_item: Mutex::new(None),
+    });
+    step("settings loaded");
     let result = tauri::Builder::default()
+        .manage(shared.clone())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             // Mac: no Dock icon, only the menu bar icon (stays hidden like on Windows)
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let settings: Settings = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            let (tx, rx) = channel::<Cmd>();
-            let shared = Arc::new(Shared {
-                dir,
-                settings: Mutex::new(settings),
-                active: AtomicBool::new(false),
-                pill_gen: AtomicU64::new(0),
-                tx: Mutex::new(Some(tx.clone())),
-                tray_item: Mutex::new(None),
-            });
-            app.manage(shared.clone());
             let handle = app.handle().clone();
-            step("settings loaded");
 
             // Alt+S / Alt+Shift+S while Chrome is active -> the sniper thread
             let (htx, hrx) = channel::<win::Hot>();
