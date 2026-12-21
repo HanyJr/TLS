@@ -30,7 +30,8 @@ use tauri_plugin_opener::OpenerExt;
 // ---------- settings (same numbers as LeadSniper.ahk) ----------
 const GAP_MS: u64 = 3000; // at most one click + Confirm every 3 seconds
 const ENTER_AFTER: (u32, u32) = (250, 400); // wait after the click before Confirm / Enter
-const CONFIRM_WAIT: u64 = 2000; // keep looking for the "Are you sure…?" box this long
+// keep looking for the "Are you sure…?" box this long (a Mac reads pages more slowly)
+const CONFIRM_WAIT: u64 = if cfg!(target_os = "macos") { 3000 } else { 2000 };
 const CONFIRM_POLL: u64 = 20; // look for Confirm this often (ms)
 const TAKE_REQUEST: (u32, u32) = (200, 600); // "Take lead request" this many ms after a win
 const TAKE_RETRY: u64 = 5000; // keep trying "Take lead request" this long
@@ -303,6 +304,18 @@ impl Sniper {
         self.u.button_last(doc, "Confirm").filter(win::usable) // fast exact-name search
     }
 
+    /// While waiting for the box: the quick look around the middle of the page every time,
+    /// the whole page only every 6th time (on a Mac reading the whole page is slow).
+    fn find_confirm_quick(&self, doc: &win::El, round: u32) -> Option<win::El> {
+        if let Some(b) = self.u.button_near(doc, "Confirm").filter(win::usable) {
+            return Some(b);
+        }
+        if !cfg!(target_os = "macos") || round % 6 == 0 {
+            return self.find_confirm(doc);
+        }
+        None
+    }
+
     fn press_enter(&self) {
         // A real Enter key. Only sent straight to Chrome so it never lands in another app.
         if win::foreground() == self.chrome {
@@ -315,8 +328,10 @@ impl Sniper {
     fn confirm_box(&mut self, doc: &win::El) -> String {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(CONFIRM_WAIT);
+        let mut round = 0u32;
         while self.active && Instant::now() < deadline {
-            if let Some(ok) = self.find_confirm(doc) {
+            round += 1;
+            if let Some(ok) = self.find_confirm_quick(doc, round) {
                 if win::click(&ok).is_ok() {
                     return format!("Confirm pressed {} ms after the wait", ms(start.elapsed()));
                 }
@@ -326,7 +341,7 @@ impl Sniper {
         }
         if self.active {
             self.press_enter();
-            return "Confirm not found in 2 s, Enter sent".into();
+            return format!("Confirm not found in {} s, Enter sent", CONFIRM_WAIT / 1000);
         }
         "stopped before Confirm".into()
     }

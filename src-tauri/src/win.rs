@@ -644,6 +644,10 @@ mod imp {
         }
 
         /// FindLast(doc, {Type: "Button", Name: text}): exact name, searched from the end of the page.
+        pub fn button_near(&self, _doc: &UIElement, _text: &str) -> Option<UIElement> {
+            None
+        }
+
         pub fn button_last(&self, doc: &UIElement, text: &str) -> Option<UIElement> {
             let n = self.cond(UIProperty::Name, Variant::from(text), None)?;
             let k = self.cond(UIProperty::ControlType, Variant::from(BUTTON), None)?;
@@ -1080,6 +1084,8 @@ mod imp {
         pub at: (i32, i32),
         /// the other words on that same notification (who sent it, which chat)
         pub names: Vec<String>,
+        /// the banner itself, to press it (a mouse click on a banner doesn't always open it)
+        pub el: Option<AxEl>,
     }
 
     /// Every window owner (all layers): notifications sit above normal windows.
@@ -1117,6 +1123,16 @@ mod imp {
     }
 
     pub fn rc_open(n: &RcNote) {
+        // press the banner (or the part of it that takes a press), like clicking it but reliable
+        let press = cfs("AXPress");
+        let mut cur = n.el.clone();
+        for _ in 0..4 {
+            let Some(c) = cur else { break };
+            if unsafe { AXUIElementPerformAction(c.0, press.0) } == 0 {
+                return;
+            }
+            cur = c.el("AXParent");
+        }
         mouse_click(n.at.0 as f64, n.at.1 as f64);
     }
 
@@ -1197,7 +1213,7 @@ mod imp {
                                     }
                                     Step::Go
                                 });
-                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2), names });
+                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2), names, el: Some(el) });
                             }
                         }
                     }
@@ -1340,6 +1356,63 @@ mod imp {
             let (l, t, r, b) = rect(el).ok_or("the chat has no position")?;
             mouse_click((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
             Ok(())
+        }
+
+        /// Fast search for a pop-up's button (e.g. "Confirm"): starts from what has focus and from
+        /// what sits in the middle of the page, and only looks inside the box around it, instead of
+        /// reading the whole page (which on a Mac takes up to a second or two).
+        pub fn button_near(&self, doc: &AxEl, text: &str) -> Option<AxEl> {
+            let pid = doc.pid()?;
+            let mut starts: Vec<AxEl> = Vec::new();
+            if let Some(f) = app(pid as isize).and_then(|a| a.el("AXFocusedUIElement")) {
+                starts.push(f);
+            }
+            if let (Some(sys), Some((l, t, r, b))) = (system(), rect(doc)) {
+                for fy in [0.5f32, 0.4, 0.6, 0.3, 0.7] {
+                    let (x, y) = ((l + r) as f32 / 2.0, t as f32 + (b - t) as f32 * fy);
+                    let mut out: Ref = std::ptr::null();
+                    if unsafe { AXUIElementCopyElementAtPosition(sys.0, x, y, &mut out) } == 0 {
+                        if let Some(e) = AxEl::own(out) {
+                            if e.pid() == Some(pid) {
+                                starts.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+            for st in starts {
+                let mut cur = Some(st);
+                for depth in 0..9 {
+                    let Some(c) = cur else { break };
+                    if depth == 0 || depth == 3 || depth == 5 || depth == 8 {
+                        if let Some(b) = self.button_in(&c, text, 500) {
+                            return Some(b);
+                        }
+                    }
+                    if unsafe { CFEqual(c.0, doc.0) } != 0 {
+                        break;
+                    }
+                    cur = c.el("AXParent");
+                }
+            }
+            None
+        }
+
+        fn button_in(&self, root: &AxEl, text: &str, limit: usize) -> Option<AxEl> {
+            let mut stack = vec![root.clone()];
+            let mut seen = 0;
+            while let Some(e) = stack.pop() {
+                seen += 1;
+                if seen > limit {
+                    return None;
+                }
+                let Some(n) = self.node(&e) else { continue };
+                if n.role == "AXButton" && n.words.iter().any(|w| w == text) {
+                    return Some(e);
+                }
+                stack.extend(n.kids);
+            }
+            None
         }
     }
 
@@ -1687,6 +1760,9 @@ mod imp {
             String::new()
         }
         pub fn button(&self, _d: &El, _t: &str, _s: bool) -> Option<El> {
+            None
+        }
+        pub fn button_near(&self, _d: &El, _t: &str) -> Option<El> {
             None
         }
         pub fn button_last(&self, _d: &El, _t: &str) -> Option<El> {
