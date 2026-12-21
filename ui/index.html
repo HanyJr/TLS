@@ -106,7 +106,7 @@
   const on = (e, f) => T ? T.event.listen(e, f) : (handlers[e] = handlers[e] || []).push(f);
 
   let lines = [], hotkeys = true, lastShot = "", K = "Alt";
-  const status = (t, kind) => { $("st").textContent = t; $("st").className = "st" + (kind ? " " + kind : ""); };
+  const status = (t, kind) => { $("st").textContent = t; $("st").title = t; $("st").className = "st" + (kind ? " " + kind : ""); };
   const idle = () => hotkeys ? `${K} + S in Chrome` : "Press ON on the leads page";
   function setState(on, win) {
     $("wrap").classList.toggle("on", on);
@@ -194,8 +194,9 @@
     $("perms").hidden = !need.length;
     $("permAcc").hidden = p.accessibility; $("permScr").hidden = p.screen;
     if (need.length) {
-      $("permsText").textContent = `Turn on TLS under ${need.join(" and ")}`;
+      $("permsText").textContent = `Turn on TLS under ${need.join(" and ")}. Already on? Select TLS there, press −, then add it again.`;
       status(`Allow TLS under ${need.join(" and ")} (press ⋯)`, "err");
+      $("st").title = `macOS needs TLS turned on under ${need.join(" and ")}:\nSystem Settings → Privacy & Security → ${need.join(" / ")}.\nIf TLS is already on there, select it, press −, then add it again (needed once after an update).`;
       if (!permTimer) permTimer = setInterval(checkPerms, 3000);
     } else {
       // Option + S starts by itself once Accessibility is on
