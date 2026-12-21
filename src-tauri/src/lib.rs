@@ -452,11 +452,16 @@ impl Sniper {
         if let Some(btn) = self.find_lead_button(&doc) {
             let r = win::rect(&btn).unwrap_or((0, 0, 0, 0));
             let c = if r.2 - r.0 >= 10 { win::pixel(r.0 + 4, r.1 + (r.3 - r.1) / 2) } else { None };
+            let (px, py) = (r.0 + 4, r.1 + (r.3 - r.1) / 2);
             btn_info = format!(
-                "found  |  name: {}  |  colour: {}  |  {}",
+                "found  |  name: {}  |  at {},{}  |  colour: {}  |  {}  |  Chrome on top there: {}  |  screen readable: {}",
                 win::name(&btn),
+                px,
+                py,
                 c.map(|c| format!("{c:06X}")).unwrap_or("?".into()),
-                if c.map(is_yellow).unwrap_or(false) { "READY (yellow)" } else { "not ready (grey)" }
+                if c.map(is_yellow).unwrap_or(false) { "READY (yellow)" } else { "not ready (grey)" },
+                if win::point_is(hwnd, px, py) { "yes" } else { "NO" },
+                if win::can_see_screen() { "yes" } else { "NO" }
             );
         }
         let t0 = Instant::now();
