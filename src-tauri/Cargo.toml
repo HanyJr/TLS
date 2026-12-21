@@ -1,6 +1,6 @@
 [package]
 name = "tls"
-version = "1.0.0"
+version = "1.0.1"
 description = "TLS - presses New leads the moment it turns yellow, then Confirm"
 authors = ["HanyJr"]
 edition = "2021"
@@ -27,5 +27,5 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Found
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+panic = "unwind"
 strip = true

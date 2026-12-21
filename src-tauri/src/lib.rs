@@ -768,8 +768,61 @@ fn clear_log(app: AppHandle) {
 
 static HOTKEYS_OK: AtomicBool = AtomicBool::new(false);
 
+// ---------- crash report: what went wrong, in a file and a message box ----------
+
+fn report_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))).unwrap_or_else(std::env::temp_dir);
+    base.join("space.hanyjr.tls")
+}
+
+/// One line per startup step, so a crash shows how far it got.
+fn step(text: &str) {
+    let dir = report_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("startup.log")) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}  {}", now_stamp(), text);
+    }
+}
+
+fn show_error(text: &str) {
+    let dir = report_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}  {}", now_stamp(), text);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let body = w(&format!("{text}\n\nThis is saved in:\n{}", dir.join("crash.log").display()));
+        let title = w("TLS stopped");
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+}
+
 pub fn run_app() {
-    tauri::Builder::default()
+    let _ = std::fs::remove_file(report_dir().join("startup.log"));
+    step(&format!("TLS {} starting", env!("CARGO_PKG_VERSION")));
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+        let thread = std::thread::current().name().unwrap_or("background").to_string();
+        let text = format!("Error in {thread}: {what}{place}");
+        step(&text);
+        // the main thread going down closes the app: say why. Background errors only go in the log.
+        if thread == "main" {
+            show_error(&text);
+        } else {
+            let dir = report_dir();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+                use std::io::Write;
+                let _ = writeln!(f, "{}  {}", now_stamp(), text);
+            }
+        }
+    }));
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Mac: no Dock icon, only the menu bar icon (stays hidden like on Windows)
@@ -788,10 +841,17 @@ pub fn run_app() {
             });
             app.manage(shared.clone());
             let handle = app.handle().clone();
+            step("settings loaded");
 
             // Alt+S / Alt+Shift+S while Chrome is active -> the sniper thread
             let (htx, hrx) = channel::<win::Hot>();
-            HOTKEYS_OK.store(win::start_hotkeys(htx).is_ok(), Ordering::SeqCst);
+            match win::start_hotkeys(htx) {
+                Ok(()) => {
+                    HOTKEYS_OK.store(true, Ordering::SeqCst);
+                    step("hotkeys ready");
+                }
+                Err(e) => step(&format!("hotkeys not available: {e}")),
+            }
             let tx2 = tx.clone();
             thread::spawn(move || {
                 while let Ok(h) = hrx.recv() {
@@ -802,7 +862,8 @@ pub fn run_app() {
             });
 
             let h2 = handle.clone();
-            thread::spawn(move || run_sniper(h2, rx));
+            let _ = thread::Builder::new().name("sniper".into()).spawn(move || run_sniper(h2, rx));
+            step("sniper thread started");
 
             // Tray: the sniper keeps running when the window is closed
             let show_i = MenuItem::with_id(app, "show", "Show TLS", true, None::<&str>)?;
@@ -836,10 +897,12 @@ pub fn run_app() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            step("tray ready");
 
             if let Some(p) = app.get_webview_window("pill") {
                 let _ = p.set_ignore_cursor_events(true); // click-through
             }
+            step("window ready");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -861,6 +924,9 @@ pub fn run_app() {
             }
         })
         .invoke_handler(tauri::generate_handler![get_all, set_fastest, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
-        .run(tauri::generate_context!())
-        .expect("error while running TLS");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        step(&format!("couldn't start: {e}"));
+        show_error(&format!("TLS couldn't start: {e}"));
+    }
 }
