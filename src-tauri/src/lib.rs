@@ -527,15 +527,34 @@ struct State {
 }
 
 fn run_sniper(app: AppHandle, rx: Receiver<Cmd>) {
-    let u = match win::Uia::new() {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = app.emit("note", e);
-            // still drain commands so the buttons answer
-            while let Ok(_cmd) = rx.recv() {
-                let _ = app.emit("note", "TLS works on Windows only.");
+    // On a Mac this waits until TLS is allowed under Accessibility, then carries on by itself
+    let mut told = false;
+    let u = loop {
+        match win::Uia::new() {
+            Ok(u) => {
+                if told {
+                    let _ = app.emit("allowed", ());
+                }
+                break u;
             }
-            return;
+            Err(e) => {
+                if !told {
+                    let _ = app.emit("note", e.clone());
+                    told = true;
+                }
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(_cmd) => {
+                        let _ = app.emit("note", e);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if !cfg!(any(target_os = "windows", target_os = "macos")) {
+                    // nothing to wait for on other systems
+                    while rx.recv().is_ok() {}
+                    return;
+                }
+            }
         }
     };
     win::fine_timer(true); // 1 ms timer precision
@@ -734,6 +753,29 @@ fn set_fastest(app: AppHandle, on: bool) -> Settings {
     s
 }
 
+#[derive(Serialize)]
+struct Perms {
+    accessibility: bool,
+    screen: bool,
+}
+
+#[tauri::command]
+fn permissions() -> Perms {
+    Perms { accessibility: win::trusted(), screen: win::can_see_screen() }
+}
+
+/// Mac: open the right page of System Settings.
+#[tauri::command]
+fn open_privacy(kind: String) {
+    #[cfg(target_os = "macos")]
+    {
+        let pane = if kind == "screen" { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" };
+        let _ = std::process::Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}")).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = kind;
+}
+
 #[tauri::command]
 fn toggle(app: AppHandle) {
     send(&app, Cmd::Toggle);
@@ -845,6 +887,9 @@ pub fn run_app() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
 
+            // Mac: macOS shows its own "allow" prompts and adds TLS to the Settings lists
+            win::ask_permissions();
+
             // Alt+S / Alt+Shift+S while Chrome is active -> the sniper thread
             let (htx, hrx) = channel::<win::Hot>();
             match win::start_hotkeys(htx) {
@@ -925,7 +970,7 @@ pub fn run_app() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_all, set_fastest, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .invoke_handler(tauri::generate_handler![get_all, set_fastest, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         step(&format!("couldn't start: {e}"));

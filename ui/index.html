@@ -64,6 +64,10 @@
       <button class="btn" id="checkBtn" type="button">Check page</button>
       <span><button class="linkb" id="logFile" type="button">Log file</button><button class="linkb" id="logClear" type="button">Clear</button><button class="linkb" id="quitBtn" type="button">Quit</button></span>
     </div>
+    <div class="row" id="perms" hidden style="padding-top:0">
+      <span class="hint" id="permsText">TLS needs two Mac permissions</span>
+      <span><button class="btn" id="permAcc" type="button">Accessibility</button> <button class="btn" id="permScr" type="button">Screen Recording</button></span>
+    </div>
     <pre id="check" hidden tabindex="0" aria-label="Check result"></pre>
     <pre id="log" tabindex="0" aria-label="Log"></pre>
     <span class="hint" id="keysHint">Alt + S on / off · Alt + Shift + S check (in Chrome)</span>
@@ -85,6 +89,7 @@
     check: async () => fire("check", ["Page: https://bo.travelbusinessclass.com/leads/", "Allowed page: yes", "Sniper: off", "", "'New leads' button: found  |  name: New leads  |  colour: E5E7EB  |  not ready (grey)", "'Take lead request' button: not found", "Confirm box: not on screen  (search took 4 ms)"]),
     read_log: async () => mockLog, set_fastest: async ({ on }) => { mockFast = on; return { fastest: on }; },
     show_log_file: async () => {}, clear_log: async () => {}, panel: async () => {}, hide: async () => {}, quit: async () => {},
+    permissions: async () => ({ accessibility: true, screen: true }), open_privacy: async () => {},
   };
   const call = (c, a = {}) => T ? T.core.invoke(c, a) : mock[c](a);
   const on = (e, f) => T ? T.event.listen(e, f) : (handlers[e] = handlers[e] || []).push(f);
@@ -131,15 +136,38 @@
   on("log", ({ payload }) => { lines.push(String(payload)); if (lines.length > 400) lines = lines.slice(-300); readLine(String(payload)); if (!$("panel").hidden) paintLog(); });
   on("check", ({ payload }) => { if ($("panel").hidden) openPanel(true); $("check").hidden = false; $("check").textContent = payload.join("\n"); });
   on("note", ({ payload }) => status(String(payload), "err"));
+  on("allowed", () => { if (!lastShot) status(idle()); });
+
+  // Mac: show what still needs allowing, until both are on
+  let mac = false, permTimer = null;
+  async function checkPerms() {
+    if (!mac) return;
+    let p; try { p = await call("permissions"); } catch { return; }
+    const need = [];
+    if (!p.accessibility) need.push("Accessibility");
+    if (!p.screen) need.push("Screen Recording");
+    $("perms").hidden = !need.length;
+    $("permAcc").hidden = p.accessibility; $("permScr").hidden = p.screen;
+    if (need.length) {
+      $("permsText").textContent = `Turn on TLS under ${need.join(" and ")}`;
+      status(`Allow TLS under ${need.join(" and ")} (press ⋯)`, "err");
+      if (!permTimer) permTimer = setInterval(checkPerms, 3000);
+    } else {
+      // Option + S starts by itself once Accessibility is on
+      if (permTimer) { clearInterval(permTimer); permTimer = null; hotkeys = true; if (!lastShot) status(idle()); }
+    }
+  }
+  $("permAcc").addEventListener("click", () => call("open_privacy", { kind: "accessibility" }));
+  $("permScr").addEventListener("click", () => call("open_privacy", { kind: "screen" }));
 
   (async () => {
     const a = await call("get_all");
     hotkeys = a.hotkeys; setFast(!!(a.settings && a.settings.fastest));
-    if (a.platform === "mac") { K = "Option"; $("keysHint").textContent = "Option + S on / off · Option + Shift + S check (in Chrome)"; }
+    if (a.platform === "mac") { mac = true; K = "Option"; $("keysHint").textContent = "Option + S on / off · Option + Shift + S check (in Chrome)"; }
     lines = await call("read_log");
     setState(a.active);
     if (!["win", "mac", "preview"].includes(a.platform)) status("Works on Windows and Mac", "err");
-    else if (!hotkeys && a.platform === "mac") status("Allow TLS under Accessibility, then reopen", "err");
+    if (mac) checkPerms();
   })();
 }
 </script>

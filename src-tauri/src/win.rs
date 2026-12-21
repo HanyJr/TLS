@@ -427,6 +427,10 @@ mod imp {
     struct ArrayCallBacks {
         _p: [usize; 5],
     }
+    #[repr(C)]
+    struct DictCallBacks {
+        _p: [usize; 6],
+    }
     type TapCallback = extern "C" fn(proxy: Ref, kind: u32, event: Ref, info: *mut c_void) -> Ref;
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -453,6 +457,9 @@ mod imp {
         fn CFRunLoopGetCurrent() -> Ref;
         fn CFRunLoopAddSource(rl: Ref, source: Ref, mode: Ref);
         fn CFRunLoopRun();
+        fn CFDictionaryCreate(alloc: Ref, keys: *const Ref, values: *const Ref, n: isize, kcb: *const DictCallBacks, vcb: *const DictCallBacks) -> Ref;
+        static kCFTypeDictionaryKeyCallBacks: DictCallBacks;
+        static kCFTypeDictionaryValueCallBacks: DictCallBacks;
         fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
         static kCFTypeArrayCallBacks: ArrayCallBacks;
         static kCFBooleanTrue: Ref;
@@ -461,6 +468,8 @@ mod imp {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> u8;
+        fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+        static kAXTrustedCheckOptionPrompt: Ref;
         fn AXUIElementCreateApplication(pid: i32) -> Ref;
         fn AXUIElementCreateSystemWide() -> Ref;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
@@ -489,6 +498,31 @@ mod imp {
         fn CGEventTapEnable(tap: Ref, on: bool);
         fn CGEventGetIntegerValueField(ev: Ref, field: u32) -> i64;
         fn CGEventGetFlags(ev: Ref) -> u64;
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    /// macOS asks the person to allow TLS, and adds TLS to the lists in System Settings.
+    pub fn ask_permissions() {
+        unsafe {
+            if AXIsProcessTrusted() == 0 {
+                let keys = [kAXTrustedCheckOptionPrompt];
+                let vals = [kCFBooleanTrue];
+                let opts = Cf(CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), vals.as_ptr(), 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+                AXIsProcessTrustedWithOptions(opts.0);
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                CGRequestScreenCaptureAccess();
+            }
+        }
+    }
+
+    pub fn trusted() -> bool {
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    pub fn can_see_screen() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
     }
 
     const UTF8: u32 = 0x0800_0100;
@@ -775,10 +809,21 @@ mod imp {
     }
 
     pub fn start_hotkeys(tx: Sender<Hot>) -> Result<(), String> {
-        if unsafe { AXIsProcessTrusted() } == 0 {
-            return Err("Allow TLS in System Settings, Privacy & Security, Accessibility, then reopen it.".into());
-        }
         HOT.set(tx).map_err(|_| "already started".to_string())?;
+        if !trusted() {
+            // start Option+S as soon as TLS is allowed, no reopening needed
+            std::thread::spawn(|| {
+                while !trusted() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                let _ = start_tap();
+            });
+            return Err("Allow TLS under Accessibility".into());
+        }
+        start_tap()
+    }
+
+    fn start_tap() -> Result<(), String> {
         let (ok_tx, ok_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
             // session tap, head insert, active (can swallow), key down + key up
@@ -1015,6 +1060,17 @@ mod imp {
         Skip,
         Stop,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ask_permissions() {}
+#[cfg(not(target_os = "macos"))]
+pub fn trusted() -> bool {
+    true
+}
+#[cfg(not(target_os = "macos"))]
+pub fn can_see_screen() -> bool {
+    true
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
