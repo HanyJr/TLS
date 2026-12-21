@@ -797,6 +797,15 @@ mod imp {
         fn CGRequestScreenCaptureAccess() -> bool;
     }
 
+    /// Forget TLS's old entries under Accessibility and Screen Recording. macOS ties them to one
+    /// exact build, so after an update they show "on" but no longer work, and the − button may be
+    /// greyed out. After this, macOS asks again and TLS can simply be switched on.
+    pub fn reset_permissions() {
+        for service in ["Accessibility", "ScreenCapture"] {
+            let _ = std::process::Command::new("/usr/bin/tccutil").args(["reset", service, "space.hanyjr.tls"]).status();
+        }
+    }
+
     /// macOS asks the person to allow TLS, and adds TLS to the lists in System Settings.
     pub fn ask_permissions() {
         unsafe {
@@ -1727,6 +1736,8 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 pub fn ask_permissions() {}
+#[cfg(not(target_os = "macos"))]
+pub fn reset_permissions() {}
 #[cfg(not(target_os = "macos"))]
 pub fn trusted() -> bool {
     true

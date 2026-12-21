@@ -1177,6 +1177,14 @@ fn permissions() -> Perms {
     Perms { accessibility: win::trusted(), screen: win::can_see_screen() }
 }
 
+/// Mac: clear TLS's old permission entries, let macOS ask again, open Accessibility.
+#[tauri::command]
+fn fix_permissions() {
+    win::reset_permissions();
+    win::ask_permissions();
+    open_privacy("accessibility".into());
+}
+
 /// Mac: open the right page of System Settings.
 #[tauri::command]
 fn open_privacy(kind: String) {
@@ -1300,7 +1308,20 @@ pub fn run_app() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
 
-            // Mac: macOS shows its own "allow" prompts and adds TLS to the Settings lists
+            // Mac: after an update the old permission entries don't fit the new build any more.
+            // Clear them once per new version (only if they aren't working), then macOS asks again
+            // and adds TLS to the Settings lists, so it only has to be switched on.
+            #[cfg(target_os = "macos")]
+            {
+                let mark = shared.dir.join("permissions-version.txt");
+                let now = app.package_info().version.to_string();
+                let before = std::fs::read_to_string(&mark).unwrap_or_default();
+                if before.trim() != now && !(win::trusted() && win::can_see_screen()) {
+                    win::reset_permissions();
+                    step("permissions reset for the new version");
+                }
+                let _ = std::fs::write(&mark, &now);
+            }
             win::ask_permissions();
 
             // Alt+S / Alt+Shift+S while Chrome is active -> the sniper thread
@@ -1396,7 +1417,7 @@ pub fn run_app() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_all, set_fastest, set_rc, check_update, install_update, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .invoke_handler(tauri::generate_handler![get_all, set_fastest, set_rc, check_update, install_update, permissions, fix_permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         step(&format!("couldn't start: {e}"));

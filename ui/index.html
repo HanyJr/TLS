@@ -71,7 +71,7 @@
     </div>
     <div class="row" id="perms" hidden style="padding-top:0">
       <span class="hint" id="permsText">TLS needs two Mac permissions</span>
-      <span><button class="btn" id="permAcc" type="button">Accessibility</button> <button class="btn" id="permScr" type="button">Screen Recording</button></span>
+      <span><button class="btn" id="permAcc" type="button">Accessibility</button> <button class="btn" id="permScr" type="button">Screen Recording</button> <button class="btn" id="permFix" type="button" title="Already on but still not working? This clears TLS's old entries so macOS asks again. Then just switch TLS on.">Reset &amp; ask again</button></span>
     </div>
     <pre id="check" hidden tabindex="0" aria-label="Check result"></pre>
     <pre id="log" tabindex="0" aria-label="Log"></pre>
@@ -194,9 +194,9 @@
     $("perms").hidden = !need.length;
     $("permAcc").hidden = p.accessibility; $("permScr").hidden = p.screen;
     if (need.length) {
-      $("permsText").textContent = `Turn on TLS under ${need.join(" and ")}. Already on? Select TLS there, press −, then add it again.`;
+      $("permsText").textContent = `Turn on TLS under ${need.join(" and ")}. Already on? Press Reset & ask again, then switch TLS on.`;
       status(`Allow TLS under ${need.join(" and ")} (press ⋯)`, "err");
-      $("st").title = `macOS needs TLS turned on under ${need.join(" and ")}:\nSystem Settings → Privacy & Security → ${need.join(" / ")}.\nIf TLS is already on there, select it, press −, then add it again (needed once after an update).`;
+      $("st").title = `macOS needs TLS turned on under ${need.join(" and ")}:\nSystem Settings → Privacy & Security → ${need.join(" / ")}.\nIf TLS is already on there: press ⋯ → Reset & ask again, then switch TLS on.`;
       if (!permTimer) permTimer = setInterval(checkPerms, 3000);
     } else {
       // Option + S starts by itself once Accessibility is on
@@ -205,6 +205,7 @@
   }
   $("permAcc").addEventListener("click", () => call("open_privacy", { kind: "accessibility" }));
   $("permScr").addEventListener("click", () => call("open_privacy", { kind: "screen" }));
+  $("permFix").addEventListener("click", () => call("fix_permissions"));
 
   (async () => {
     const a = await call("get_all");
