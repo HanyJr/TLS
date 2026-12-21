@@ -713,6 +713,7 @@ fn run_rc(app: AppHandle) {
         }
     };
     let mut seen: HashMap<String, Instant> = HashMap::new();
+    let mut noticed: HashMap<String, Instant> = HashMap::new(); // notifications written to the log
     let mut last_reply: Option<Instant> = None;
     let mut was_on = false;
     loop {
@@ -727,7 +728,17 @@ fn run_rc(app: AppHandle) {
             continue;
         }
         seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
-        if let Some(note) = u.rc_note(&is_request) {
+        noticed.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+        // every notification TLS can see goes in the log once, so a missed request can be explained
+        let mut saw_now: Vec<String> = Vec::new();
+        let found = u.rc_note(&is_request, &mut |d: String| saw_now.push(d));
+        for d in saw_now {
+            if !noticed.contains_key(&d) {
+                noticed.insert(d.clone(), Instant::now());
+                log(&app, &format!("RC  sees: {}", d.chars().take(300).collect::<String>()));
+            }
+        }
+        if let Some(note) = found {
             // each notification once, and at most one reply every 2 seconds
             if !seen.contains_key(&note.text) && last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
                 seen.insert(note.text.clone(), Instant::now());

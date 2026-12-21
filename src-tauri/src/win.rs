@@ -334,25 +334,54 @@ mod imp {
     impl Uia {
         /// Windows notifications (and RingCentral's own pop-ups): the first one from RingCentral
         /// that has a request word in it.
-        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool, saw: &mut dyn FnMut(String)) -> Option<RcNote> {
             let all = self.a.create_true_condition().ok()?;
+            // 1) windows that look like notifications
+            let mut cands: Vec<(isize, bool)> = Vec::new(); // (window, is RingCentral's own pop-up)
             for h in visible_windows() {
                 let exe = exe_of(h);
                 let class = class_of(h as HWND);
-                let toast = class == "Windows.UI.Core.CoreWindow"
-                    && (exe == "shellexperiencehost.exe" || exe == "shellhost.exe" || title(h).to_lowercase().contains("notification"));
+                let t = title(h).to_lowercase();
+                let toast = (class == "Windows.UI.Core.CoreWindow" && (exe == "shellexperiencehost.exe" || exe == "shellhost.exe" || t.contains("notification")))
+                    || ((exe == "shellexperiencehost.exe" || exe == "shellhost.exe") && t.contains("notification"));
                 let popup = exe == "ringcentral.exe"
                     && window_rect(h).map(|(l, t, r, b)| r - l > 0 && r - l <= 700 && b - t <= 500).unwrap_or(false);
-                if !toast && !popup {
-                    continue;
+                if toast || popup {
+                    cands.push((h, popup));
                 }
+            }
+            // 2) what Windows itself lists on the desktop as a notification (newer Windows versions)
+            if let Ok(desk) = self.a.get_root_element() {
+                if let Ok(kids) = desk.find_all(TreeScope::Children, &all) {
+                    for k in kids {
+                        if name(&k).to_lowercase().contains("notification") {
+                            if let Ok(h) = k.get_native_window_handle() {
+                                let h: isize = h.into();
+                                if h != 0 && !cands.iter().any(|(c, _)| *c == h) {
+                                    cands.push((h, false));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (h, popup) in cands {
                 if popup {
                     wake(h);
                 }
-                let Ok(root) = self.a.element_from_handle(Handle::from(h)) else { continue };
+                let Ok(root) = self.a.element_from_handle(Handle::from(h)) else {
+                    saw(format!("{} window {:?} couldn't be read", exe_of(h), title(h)));
+                    continue;
+                };
                 let Ok(items) = root.find_all(TreeScope::Descendants, &all) else { continue };
                 let named: Vec<(String, &UIElement)> = items.iter().map(|e| (name(e), e)).filter(|(n, _)| !n.is_empty()).collect();
-                if toast && !named.iter().any(|(n, _)| n.contains("RingCentral")) {
+                if named.is_empty() {
+                    continue;
+                }
+                let mut texts: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
+                texts.dedup();
+                saw(format!("{} {:?}: {}", exe_of(h), title(h), texts.iter().take(8).map(|t| t.replace('\n', " ")).collect::<Vec<_>>().join(" | ")));
+                if !popup && !named.iter().any(|(n, _)| n.contains("RingCentral")) {
                     continue;
                 }
                 if let Some((n, el)) = named.iter().find(|(n, _)| is_req(n)) {
@@ -970,7 +999,7 @@ mod imp {
 
     impl Uia {
         /// macOS notification banners: the first one from RingCentral with a request word in it.
-        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool, saw: &mut dyn FnMut(String)) -> Option<RcNote> {
             for pid in all_owner_pids(&["Notification Center", "NotificationCenter"]) {
                 let Some(a) = app(pid) else { continue };
                 let Some(wins) = a.attr("AXWindows") else { continue };
@@ -983,7 +1012,9 @@ mod imp {
                 for w in roots {
                     let mut from_rc = false;
                     let mut hit: Option<(String, AxEl)> = None;
+                    let mut all_words: Vec<String> = Vec::new();
                     self.walk(&w, false, |el, n| {
+                        all_words.extend(n.words.iter().cloned());
                         for t in &n.words {
                             if t.contains("RingCentral") {
                                 from_rc = true;
@@ -994,6 +1025,10 @@ mod imp {
                         }
                         Step::Go
                     });
+                    if !all_words.is_empty() {
+                        all_words.dedup();
+                        saw(format!("Notification Center: {}", all_words.iter().take(8).cloned().collect::<Vec<_>>().join(" | ")));
+                    }
                     if let (true, Some((text, el))) = (from_rc, hit) {
                         if let Some((l, t, r, b)) = rect(&el) {
                             if r > l && b > t {
@@ -1457,7 +1492,7 @@ mod imp {
     }
     pub fn rc_open(_n: &RcNote) {}
     impl Uia {
-        pub fn rc_note(&self, _is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+        pub fn rc_note(&self, _is_req: &dyn Fn(&str) -> bool, _saw: &mut dyn FnMut(String)) -> Option<RcNote> {
             None
         }
         pub fn rc_reply(&self) -> Result<(), String> {
