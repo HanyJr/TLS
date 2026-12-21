@@ -45,10 +45,12 @@ const LOG_NAME: &str = "LeadSniper.log";
 struct Settings {
     /// No 250–400 ms wait before Confirm: press it the moment it shows up.
     fastest: bool,
+    /// Reply + to RingCentral notifications that say "Request" / "Req".
+    rc: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { fastest: false }
+        Settings { fastest: false, rc: false }
     }
 }
 const LEAD_BUTTON: &str = "New leads";
@@ -526,6 +528,53 @@ struct State {
     window: String,
 }
 
+// ---------- RingCentral: reply + to requests ----------
+
+/// Watches RingCentral notifications. A request -> click it (opens that chat) -> + and Enter.
+fn run_rc(app: AppHandle) {
+    let sh = app.state::<Arc<Shared>>().inner().clone();
+    let u = loop {
+        match win::Uia::new() {
+            Ok(u) => break u,
+            Err(_) => thread::sleep(Duration::from_secs(2)),
+        }
+    };
+    let mut seen: HashMap<String, Instant> = HashMap::new();
+    let mut last_reply: Option<Instant> = None;
+    let mut was_on = false;
+    loop {
+        let on = sh.settings.lock().unwrap().rc;
+        if on != was_on {
+            was_on = on;
+            seen.clear();
+            log(&app, if on { "--- RC replies ON" } else { "--- RC replies OFF" });
+        }
+        if !on {
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        if let Some(note) = u.rc_note(&is_request) {
+            // each notification once, and at most one reply every 2 seconds
+            if !seen.contains_key(&note.text) && last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true) {
+                seen.insert(note.text.clone(), Instant::now());
+                let t0 = Instant::now();
+                win::rc_open(&note);
+                let opened = t0.elapsed();
+                let short: String = note.text.chars().take(80).collect();
+                match u.rc_reply() {
+                    Ok(()) => {
+                        last_reply = Some(Instant::now());
+                        log(&app, &format!("RC  request seen -> opened in {} ms | + sent | total {} ms ({short})", ms(opened), ms(t0.elapsed())));
+                    }
+                    Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+
 fn run_sniper(app: AppHandle, rx: Receiver<Cmd>) {
     // On a Mac this waits until TLS is allowed under Accessibility, then carries on by itself
     let mut told = false;
@@ -694,7 +743,7 @@ const PANEL_H: f64 = 280.0;
 #[tauri::command]
 fn panel(app: AppHandle, open: bool) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_size(tauri::LogicalSize::new(300.0, if open { PANEL_H } else { BAR_H }));
+        let _ = w.set_size(tauri::LogicalSize::new(330.0, if open { PANEL_H } else { BAR_H }));
     }
 }
 
@@ -738,6 +787,19 @@ fn get_all(app: AppHandle) -> AllOut {
         hotkeys: HOTKEYS_OK.load(Ordering::SeqCst),
         log_path: sh.dir.join(LOG_NAME).display().to_string(),
     }
+}
+
+#[tauri::command]
+fn set_rc(app: AppHandle, on: bool) -> Settings {
+    let sh = app.state::<Arc<Shared>>();
+    let s = {
+        let mut s = sh.settings.lock().unwrap();
+        s.rc = on;
+        s.clone()
+    };
+    let _ = std::fs::create_dir_all(&sh.dir);
+    let _ = std::fs::write(sh.dir.join("settings.json"), serde_json::to_string_pretty(&s).unwrap_or_default());
+    s
 }
 
 #[tauri::command]
@@ -911,6 +973,8 @@ pub fn run_app() {
             let h2 = handle.clone();
             let _ = thread::Builder::new().name("sniper".into()).spawn(move || run_sniper(h2, rx));
             step("sniper thread started");
+            let h3 = handle.clone();
+            let _ = thread::Builder::new().name("rc".into()).spawn(move || run_rc(h3));
 
             // Tray: the sniper keeps running when the window is closed
             let show_i = MenuItem::with_id(app, "show", "Show TLS", true, None::<&str>)?;
@@ -979,7 +1043,7 @@ pub fn run_app() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_all, set_fastest, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .invoke_handler(tauri::generate_handler![get_all, set_fastest, set_rc, permissions, open_privacy, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         step(&format!("couldn't start: {e}"));

@@ -65,6 +65,11 @@ pub fn stop_visible(texts: &[String]) -> bool {
     texts.iter().any(|t| is_stop(t))
 }
 
+/// "Request" or "Req" as a word, any capitals (also "requests", "reqs"), not "required" or "requirement".
+pub fn is_request(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w.to_lowercase().as_str(), "req" | "reqs" | "request" | "requests"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +114,15 @@ mod tests {
         assert!(is_stop("your lead limit for today has been reached."));
         assert!(!is_stop("Lead already taken"));
         assert!(stop_visible(&["x".into(), "Your lead limit for today has been reached".into()]));
+    }
+
+    #[test]
+    fn request_words() {
+        for t in ["Request", "req", "New REQ for Paris", "request: JFK-LHR", "2 requests", "Req.", "need a req!"] {
+            assert!(is_request(t), "{t}");
+        }
+        for t in ["required docs", "requirement", "prequel", "frequent flyer", "RingCentral", ""] {
+            assert!(!is_request(t), "{t}");
+        }
     }
 }

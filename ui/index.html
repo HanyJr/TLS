@@ -23,8 +23,8 @@
   .ib { border: 1px solid var(--border); background: var(--raised); border-radius: 9px; height: 30px; min-width: 26px; display: grid; place-items: center; flex: none; }
   .ib:hover { border-color: var(--accent); }
   .ib svg { width: 14px; height: 14px; }
-  #fast { padding: 0 8px; font-size: 11px; font-weight: 700; color: var(--muted); }
-  #fast[aria-pressed=true] { color: var(--accent-hover); border-color: var(--accent); }
+  .tog { padding: 0 7px; font-size: 11px; font-weight: 700; color: var(--muted); }
+  .tog[aria-pressed=true] { color: var(--accent-hover); border-color: var(--accent); }
   #power { width: 44px; background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 800; font-size: 11px; }
   #power:hover { background: var(--accent-hover); }
   .on #power { background: transparent; color: var(--danger); border-color: var(--danger); }
@@ -54,7 +54,8 @@
       <div class="top"><span class="dot" aria-hidden="true"></span><span id="state">TLS off</span></div>
       <span class="st" id="st" aria-live="polite">Alt + S in Chrome</span>
     </div>
-    <button class="ib" id="fast" type="button" aria-pressed="false" title="Fastest: press Confirm the moment it shows up, no wait">Fast</button>
+    <button class="ib tog" id="rc" type="button" aria-pressed="false" title="RingCentral: reply + to notifications that say Request or Req">RC</button>
+    <button class="ib tog" id="fast" type="button" aria-pressed="false" title="Fastest: press Confirm the moment it shows up, no wait">Fast</button>
     <button class="ib" id="power" type="button" aria-label="Turn TLS on">ON</button>
     <button class="ib ghost" id="more" type="button" aria-expanded="false" aria-controls="panel" aria-label="Check and log" title="Check and log"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
     <button class="ib ghost" id="hideBtn" type="button" aria-label="Hide to the tray" title="Hide to the tray (keeps running)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg></button>
@@ -70,6 +71,7 @@
     </div>
     <pre id="check" hidden tabindex="0" aria-label="Check result"></pre>
     <pre id="log" tabindex="0" aria-label="Log"></pre>
+    <span class="hint">RC: replies + to RingCentral notifications that say Request or Req.</span>
     <span class="hint" id="keysHint">Alt + S on / off · Alt + Shift + S check (in Chrome)</span>
   </div>
 </div>
@@ -84,7 +86,8 @@
   let mockOn = false, mockFast = false;
   const mockLog = ["2026-12-20 22:42:47.154  --- turned ON", "2026-12-20 22:42:47.154  SHOT  yellow seen -> clicked in 9 ms | waited 300 ms | Confirm pressed 16 ms after the wait | total 313 ms (colour FBBF24)", "2026-12-20 22:42:47.300  WON lead #693901"];
   const mock = {
-    get_all: async () => ({ settings: { fastest: mockFast }, active: mockOn, platform: "preview", version: "1.0.0", hotkeys: true }),
+    get_all: async () => ({ settings: { fastest: mockFast, rc: false }, active: mockOn, platform: "preview", version: "1.0.0", hotkeys: true }),
+    set_rc: async ({ on }) => { fire("log", `2026-12-21 22:10:00.000  --- RC replies ${on ? "ON" : "OFF"}`); return { rc: on }; },
     toggle: async () => { mockOn = !mockOn; fire("state", { active: mockOn, window: "BO - Google Chrome" }); fire("log", `2026-12-21 01:00:00.000  --- turned ${mockOn ? "ON" : "OFF"}`); },
     check: async () => fire("check", ["Page: https://bo.travelbusinessclass.com/leads/", "Allowed page: yes", "Sniper: off", "", "'New leads' button: found  |  name: New leads  |  colour: E5E7EB  |  not ready (grey)", "'Take lead request' button: not found", "Confirm box: not on screen  (search took 4 ms)"]),
     read_log: async () => mockLog, set_fastest: async ({ on }) => { mockFast = on; return { fastest: on }; },
@@ -106,12 +109,18 @@
     else if (!lastShot) status(idle());
   }
   function setFast(f) { $("fast").setAttribute("aria-pressed", f); }
+  function setRc(f) { $("rc").setAttribute("aria-pressed", f); $("rc").title = f ? "RingCentral replies are ON: + goes to any notification that says Request or Req" : "RingCentral: reply + to notifications that say Request or Req"; }
   // "SHOT  yellow seen -> clicked in 9 ms | ... | total 313 ms (colour FBBF24)"
   function readLine(l) {
     const shot = /SHOT .*clicked in (\d+) ms .*\| total (\d+) ms/.exec(l);
     if (shot) { lastShot = `Clicked in ${shot[1]} ms · total ${shot[2]} ms`; status(lastShot); return; }
     const won = /WON lead #(\d+)/.exec(l);
     if (won) { lastShot = `Won lead #${won[1]}`; status(lastShot, "ok"); return; }
+    const rc = /RC  request seen -> opened in (\d+) ms .*total (\d+) ms/.exec(l);
+    if (rc) { lastShot = `RC: + sent in ${rc[2]} ms`; status(lastShot, "ok"); return; }
+    const rcFail = /RC  request seen, \+ not sent: (.+?) \(/.exec(l);
+    if (rcFail) { lastShot = `RC: ${rcFail[1]}`; status(lastShot, "err"); return; }
+    if (/--- RC replies (ON|OFF)/.test(l)) { lastShot = /ON/.test(l) ? "RC on: replying + to requests" : ""; if (lastShot) status(lastShot); else status($("wrap").classList.contains("on") ? "Watching New leads" : idle()); return; }
     const off = /--- turned OFF \((.+)\)/.exec(l);
     if (off) { lastShot = `Off: ${off[1]}`; status(lastShot, off[1] === "stop message" ? "" : "err"); }
   }
@@ -129,6 +138,7 @@
   });
   $("power").addEventListener("click", () => call("toggle"));
   $("fast").addEventListener("click", async () => { const f = $("fast").getAttribute("aria-pressed") !== "true"; setFast(f); try { await call("set_fastest", { on: f }); } catch { setFast(!f); } });
+  $("rc").addEventListener("click", async () => { const f = $("rc").getAttribute("aria-pressed") !== "true"; setRc(f); try { await call("set_rc", { on: f }); } catch { setRc(!f); } });
   $("hideBtn").addEventListener("click", () => call("hide"));
   $("quitBtn").addEventListener("click", () => call("quit"));
   $("checkBtn").addEventListener("click", () => { $("check").hidden = false; $("check").textContent = "Checking the Chrome page..."; call("check"); });
@@ -167,7 +177,7 @@
 
   (async () => {
     const a = await call("get_all");
-    hotkeys = a.hotkeys; setFast(!!(a.settings && a.settings.fastest));
+    hotkeys = a.hotkeys; setFast(!!(a.settings && a.settings.fastest)); setRc(!!(a.settings && a.settings.rc));
     if (a.platform === "mac") { mac = true; K = "Option"; $("keysHint").textContent = "Option + S on / off · Option + Shift + S check (in Chrome)"; }
     lines = await call("read_log");
     setState(a.active);

@@ -8,17 +8,17 @@ mod imp {
     use std::sync::mpsc::Sender;
     use std::sync::OnceLock;
     use uiautomation::patterns::{UIInvokePattern, UILegacyIAccessiblePattern, UITogglePattern};
-    use uiautomation::types::{Handle, PropertyConditionFlags, TreeScope, UIProperty};
+    use uiautomation::types::{ControlType, Handle, PropertyConditionFlags, TreeScope, UIProperty};
     use uiautomation::variants::Variant;
     use uiautomation::{UIAutomation, UIElement};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect,
+        CallNextHookEx, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
         SendMessageTimeoutW, SetCursorPos, SetWindowPos, SetWindowsHookExW, ShowWindow, WindowFromPoint, GA_ROOT, HWND_TOPMOST,
         KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -60,24 +60,33 @@ mod imp {
         unsafe { GetForegroundWindow() as isize }
     }
 
-    /// Is this window a Chrome window (ahk_exe chrome.exe)?
-    pub fn is_chrome(hwnd: isize) -> bool {
+    /// The program a window belongs to, e.g. "chrome.exe" (lower case).
+    fn exe_of(hwnd: isize) -> String {
         if hwnd == 0 {
-            return false;
+            return String::new();
         }
         unsafe {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd as HWND, &mut pid);
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                return false;
+                return String::new();
             }
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
             CloseHandle(h);
-            ok && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase().ends_with("\\chrome.exe")
+            if !ok {
+                return String::new();
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+            full.rsplit('\\').next().unwrap_or("").to_string()
         }
+    }
+
+    /// Is this window a Chrome window (ahk_exe chrome.exe)?
+    pub fn is_chrome(hwnd: isize) -> bool {
+        exe_of(hwnd) == "chrome.exe"
     }
 
     unsafe extern "system" fn collect_chrome(h: HWND, l: LPARAM) -> i32 {
@@ -176,6 +185,7 @@ mod imp {
     fn mouse_click(x: i32, y: i32) {
         unsafe {
             SetCursorPos(x, y);
+            std::thread::sleep(std::time::Duration::from_millis(15));
             let mut d = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
             d.Anonymous.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
             let mut u = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
@@ -270,6 +280,125 @@ mod imp {
         match ok_rx.recv() {
             Ok(true) => Ok(()),
             _ => Err("Alt + S couldn't be set up. Use the On button instead.".into()),
+        }
+    }
+
+
+    // ------------------------------------------------------------ RingCentral requests
+
+    /// A RingCentral notification with a request in it, and where to click it.
+    pub struct RcNote {
+        pub text: String,
+        pub at: (i32, i32),
+    }
+
+    unsafe extern "system" fn collect_visible(h: HWND, l: LPARAM) -> i32 {
+        let out = &mut *(l as *mut Vec<isize>);
+        if IsWindowVisible(h) != 0 {
+            out.push(h as isize);
+        }
+        1
+    }
+
+    fn visible_windows() -> Vec<isize> {
+        let mut v: Vec<isize> = Vec::new();
+        unsafe { EnumWindows(Some(collect_visible), &mut v as *mut _ as LPARAM) };
+        v
+    }
+
+    /// Click the notification (opens that chat), then put the cursor back where it was.
+    pub fn rc_open(n: &RcNote) {
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            let had = GetCursorPos(&mut p) != 0;
+            mouse_click(n.at.0, n.at.1);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            if had {
+                SetCursorPos(p.x, p.y);
+            }
+        }
+    }
+
+    fn type_plus_enter() {
+        let mut d = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+        d.Anonymous.ki.wScan = '+' as u16;
+        d.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE;
+        let mut u = d;
+        u.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        let v = [d, u];
+        unsafe { SendInput(2, v.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        send_enter();
+    }
+
+    impl Uia {
+        /// Windows notifications (and RingCentral's own pop-ups): the first one from RingCentral
+        /// that has a request word in it.
+        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+            let all = self.a.create_true_condition().ok()?;
+            for h in visible_windows() {
+                let exe = exe_of(h);
+                let class = class_of(h as HWND);
+                let toast = class == "Windows.UI.Core.CoreWindow"
+                    && (exe == "shellexperiencehost.exe" || exe == "shellhost.exe" || title(h).to_lowercase().contains("notification"));
+                let popup = exe == "ringcentral.exe"
+                    && window_rect(h).map(|(l, t, r, b)| r - l > 0 && r - l <= 700 && b - t <= 500).unwrap_or(false);
+                if !toast && !popup {
+                    continue;
+                }
+                if popup {
+                    wake(h);
+                }
+                let Ok(root) = self.a.element_from_handle(Handle::from(h)) else { continue };
+                let Ok(items) = root.find_all(TreeScope::Descendants, &all) else { continue };
+                let named: Vec<(String, &UIElement)> = items.iter().map(|e| (name(e), e)).filter(|(n, _)| !n.is_empty()).collect();
+                if toast && !named.iter().any(|(n, _)| n.contains("RingCentral")) {
+                    continue;
+                }
+                if let Some((n, el)) = named.iter().find(|(n, _)| is_req(n)) {
+                    if let Some((l, t, r, b)) = rect(el) {
+                        if r > l && b > t {
+                            return Some(RcNote { text: n.clone(), at: ((l + r) / 2, (t + b) / 2) });
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        /// After the notification opened the chat: wait for RingCentral's message box, type + and Enter.
+        pub fn rc_reply(&self) -> Result<(), String> {
+            let editable = |e: &UIElement| matches!(e.get_control_type(), Ok(ControlType::Edit) | Ok(ControlType::Document));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+            let mut rc_window = 0isize;
+            while std::time::Instant::now() < deadline {
+                let fg = foreground();
+                if exe_of(fg) == "ringcentral.exe" {
+                    rc_window = fg;
+                    if let Ok(f) = self.a.get_focused_element() {
+                        if editable(&f) {
+                            type_plus_enter();
+                            return Ok(());
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if rc_window == 0 {
+                return Err("RingCentral didn't come to the front".into());
+            }
+            // the chat is open but the message box isn't focused: focus the last text box and type
+            let root = self.a.element_from_handle(Handle::from(rc_window)).map_err(|e| e.to_string())?;
+            let cond = self.a.create_property_condition(UIProperty::ControlType, Variant::from(ControlType::Edit as i32), None).map_err(|e| e.to_string())?;
+            let boxes = root.find_all(TreeScope::Descendants, &cond).map_err(|e| e.to_string())?;
+            let bx = boxes.into_iter().filter(|b| b.is_enabled().unwrap_or(false) && !b.is_offscreen().unwrap_or(true)).last().ok_or("no message box found")?;
+            bx.set_focus().map_err(|e| e.to_string())?;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if foreground() != rc_window {
+                return Err("RingCentral lost focus".into());
+            }
+            type_plus_enter();
+            Ok(())
         }
     }
 
@@ -499,6 +628,7 @@ mod imp {
         fn CGEventGetIntegerValueField(ev: Ref, field: u32) -> i64;
         fn CGEventGetFlags(ev: Ref) -> u64;
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGEventKeyboardSetUnicodeString(ev: Ref, len: usize, chars: *const u16);
         fn CGRequestScreenCaptureAccess() -> bool;
     }
 
@@ -780,6 +910,142 @@ mod imp {
     pub fn show_no_activate(_h: isize, _x: i32, _y: i32) {}
     #[allow(dead_code)]
     pub fn hide(_h: isize) {}
+
+
+    // ------------------------------------------------------------ RingCentral requests
+
+    pub struct RcNote {
+        pub text: String,
+        pub at: (i32, i32),
+    }
+
+    /// Every window owner (all layers): notifications sit above normal windows.
+    fn all_owner_pids(name_starts: &[&str]) -> Vec<isize> {
+        let mut out = Vec::new();
+        unsafe {
+            let list = Cf(CGWindowListCopyWindowInfo(1, 0));
+            if list.0.is_null() {
+                return out;
+            }
+            let (k_pid, k_name) = (cfs("kCGWindowOwnerPID"), cfs("kCGWindowOwnerName"));
+            for i in 0..CFArrayGetCount(list.0) {
+                let d = CFArrayGetValueAtIndex(list.0, i);
+                let name = string_of(CFDictionaryGetValue(d, k_name.0)).unwrap_or_default();
+                if !name_starts.iter().any(|n| name.starts_with(n)) {
+                    continue;
+                }
+                let v = CFDictionaryGetValue(d, k_pid.0);
+                let mut n: i64 = 0;
+                if !v.is_null() && CFNumberGetValue(v, 4, &mut n as *mut i64 as *mut c_void) != 0 && !out.contains(&(n as isize)) {
+                    out.push(n as isize);
+                }
+            }
+        }
+        out
+    }
+
+    fn rc_front() -> Option<isize> {
+        let fg = foreground();
+        window_owners().into_iter().find(|(p, n)| *p == fg && n.starts_with("RingCentral")).map(|(p, _)| p)
+    }
+
+    pub fn rc_open(n: &RcNote) {
+        mouse_click(n.at.0 as f64, n.at.1 as f64);
+    }
+
+    fn type_plus_enter() {
+        unsafe {
+            let plus: [u16; 1] = ['+' as u16];
+            for down in [true, false] {
+                let e = Cf(CGEventCreateKeyboardEvent(std::ptr::null(), 0, down));
+                if !e.0.is_null() {
+                    CGEventKeyboardSetUnicodeString(e.0, 1, plus.as_ptr());
+                    CGEventPost(0, e.0);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        send_enter();
+    }
+
+    impl Uia {
+        /// macOS notification banners: the first one from RingCentral with a request word in it.
+        pub fn rc_note(&self, is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+            for pid in all_owner_pids(&["Notification Center", "NotificationCenter"]) {
+                let Some(a) = app(pid) else { continue };
+                let Some(wins) = a.attr("AXWindows") else { continue };
+                let roots: Vec<AxEl> = unsafe {
+                    if CFGetTypeID(wins.0) != CFArrayGetTypeID() {
+                        continue;
+                    }
+                    (0..CFArrayGetCount(wins.0)).filter_map(|i| AxEl::borrow(CFArrayGetValueAtIndex(wins.0, i))).collect()
+                };
+                for w in roots {
+                    let mut from_rc = false;
+                    let mut hit: Option<(String, AxEl)> = None;
+                    self.walk(&w, false, |el, n| {
+                        for t in &n.words {
+                            if t.contains("RingCentral") {
+                                from_rc = true;
+                            }
+                            if hit.is_none() && is_req(t) {
+                                hit = Some((t.clone(), el.clone()));
+                            }
+                        }
+                        Step::Go
+                    });
+                    if let (true, Some((text, el))) = (from_rc, hit) {
+                        if let Some((l, t, r, b)) = rect(&el) {
+                            if r > l && b > t {
+                                return Some(RcNote { text, at: ((l + r) / 2, (t + b) / 2) });
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        /// After the banner opened the chat: wait for RingCentral's message box, type + and Enter.
+        pub fn rc_reply(&self) -> Result<(), String> {
+            let editable = |role: &str| matches!(role, "AXTextArea" | "AXTextField");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+            let mut rc_pid = 0isize;
+            while std::time::Instant::now() < deadline {
+                if let Some(p) = rc_front() {
+                    rc_pid = p;
+                    if let Some(f) = app(p).and_then(|a| a.el("AXFocusedUIElement")) {
+                        if f.text("AXRole").map(|r| editable(&r)).unwrap_or(false) {
+                            type_plus_enter();
+                            return Ok(());
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if rc_pid == 0 {
+                return Err("RingCentral didn't come to the front".into());
+            }
+            // chat open but the message box isn't focused: focus the last text box and type
+            let w = front_window(rc_pid).ok_or("no RingCentral window")?;
+            let mut last: Option<AxEl> = None;
+            self.walk(&w, false, |el, n| {
+                if editable(&n.role) {
+                    last = Some(el.clone());
+                }
+                Step::Go
+            });
+            let bx = last.ok_or("no message box found")?;
+            let k = cfs("AXFocused");
+            unsafe { AXUIElementSetAttributeValue(bx.0, k.0, kCFBooleanTrue) };
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if rc_front() != Some(rc_pid) {
+                return Err("RingCentral lost focus".into());
+            }
+            type_plus_enter();
+            Ok(())
+        }
+    }
 
     // ------------------------------------------------------------ Option+S / Option+Shift+S
 
@@ -1184,6 +1450,19 @@ mod imp {
     pub fn hide(_h: isize) {}
     pub fn start_hotkeys(_tx: Sender<Hot>) -> Result<(), String> {
         Err(UNSUPPORTED.into())
+    }
+    pub struct RcNote {
+        pub text: String,
+        pub at: (i32, i32),
+    }
+    pub fn rc_open(_n: &RcNote) {}
+    impl Uia {
+        pub fn rc_note(&self, _is_req: &dyn Fn(&str) -> bool) -> Option<RcNote> {
+            None
+        }
+        pub fn rc_reply(&self) -> Result<(), String> {
+            Err(UNSUPPORTED.into())
+        }
     }
 }
 

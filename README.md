@@ -10,6 +10,7 @@ LeadSniper.ahk (v2.1, fast mode) as a small Windows app. No spot to pick: it fin
 - "Please add at least one PQ" / "lead limit reached" -> turns itself off.
 - Only on bo.travelbusinessclass.com/leads|experts and *.tmgbo.com pages.
 - Every shot is timed in LeadSniper.log (same format as the AHK log).
+- **RC** switch: when a RingCentral notification says "Request" or "Req", TLS clicks it (opens that chat), types **+** and presses Enter. Only types once RingCentral is in front with its message box ready.
 
 The window is a small bar. Hide it (the - button or minimize) and it leaves the taskbar and
 keeps running in the tray; click the tray icon to bring it back.
