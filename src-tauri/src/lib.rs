@@ -745,8 +745,8 @@ fn run_rc(app: AppHandle) {
             (None, _) => armed = true,
             // a different notification (other text, or another one stacked in another spot)
             (Some(n), Some((t, at))) if n.text != *t || n.at != *at => armed = true,
-            // the same one still showing long after the reply: Windows reused it for a new message
-            (Some(_), _) if last_reply.map(|t| t.elapsed() > Duration::from_secs(8)).unwrap_or(true) => armed = true,
+            // the same one still showing 3.5 s after the reply: Windows reused it for a new message
+            (Some(_), _) if last_reply.map(|t| t.elapsed() > Duration::from_millis(3500)).unwrap_or(true) => armed = true,
             _ => {}
         }
         if let Some(note) = found {
