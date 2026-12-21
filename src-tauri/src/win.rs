@@ -312,7 +312,7 @@ mod imp {
             let mut p = POINT { x: 0, y: 0 };
             let had = GetCursorPos(&mut p) != 0;
             mouse_click(n.at.0, n.at.1);
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::thread::sleep(std::time::Duration::from_millis(12));
             if had {
                 SetCursorPos(p.x, p.y);
             }
@@ -325,10 +325,9 @@ mod imp {
         d.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE;
         let mut u = d;
         u.Anonymous.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        let v = [d, u];
-        unsafe { SendInput(2, v.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        send_enter();
+        // "+" and Enter in one burst: they arrive in order, with no gap
+        let v = [d, u, key(0x0D, false), key(0x0D, true)];
+        unsafe { SendInput(4, v.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
     }
 
     impl Uia {
@@ -414,14 +413,14 @@ mod imp {
                     }
                     // RingCentral hides its page from UI Automation, but opening a chat from a
                     // notification puts the cursor in the message box: give the chat a moment, then type
-                    if since.elapsed() >= std::time::Duration::from_millis(350) {
+                    if since.elapsed() >= std::time::Duration::from_millis(200) {
                         type_plus_enter();
                         return Ok(());
                     }
                 } else {
                     rc_since = None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if rc_window == 0 {
                 return Err("RingCentral didn't come to the front".into());
@@ -437,6 +436,87 @@ mod imp {
                 return Err("RingCentral lost focus".into());
             }
             type_plus_enter();
+            Ok(())
+        }
+    }
+
+
+    /// RingCentral's main window as seen through UI Automation.
+    pub struct RcScan {
+        pub window: isize,
+        pub unread: u32,
+        pub items: Vec<(String, UIElement)>,
+    }
+
+    /// "(3) RingCentral - Sydney Gray" -> 3
+    fn unread_in(title: &str) -> u32 {
+        title.trim().strip_prefix('(').and_then(|r| r.split(')').next()).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+    }
+
+    /// Bring a window to the front even when TLS isn't the active app.
+    fn bring_front(h: isize) {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow, SW_RESTORE};
+        unsafe {
+            if minimized(h) {
+                ShowWindow(h as HWND, SW_RESTORE);
+            }
+            let fg = GetForegroundWindow();
+            let theirs = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+            let mine = GetCurrentThreadId();
+            let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, 1) != 0;
+            SetForegroundWindow(h as HWND);
+            BringWindowToTop(h as HWND);
+            if attached {
+                AttachThreadInput(mine, theirs, 0);
+            }
+        }
+    }
+
+    impl Uia {
+        /// Everything RingCentral's main window shows (woken first, like Chrome), plus its unread count.
+        pub fn rc_scan(&self) -> Option<RcScan> {
+            let h = visible_windows().into_iter().find(|&h| exe_of(h) == "ringcentral.exe" && title(h).contains("RingCentral"))?;
+            wake(h);
+            let all = self.a.create_true_condition().ok()?;
+            let root = self.a.element_from_handle(Handle::from(h)).ok()?;
+            let items = root
+                .find_all(TreeScope::Descendants, &all)
+                .ok()?
+                .into_iter()
+                .filter_map(|e| {
+                    let n = name(&e);
+                    (!n.is_empty() && n.len() < 400).then_some((n, e))
+                })
+                .collect();
+            Some(RcScan { window: h, unread: unread_in(&title(h)), items })
+        }
+
+        /// Open the chat an element belongs to, without the mouse if possible, with RingCentral in front.
+        pub fn rc_open_item(&self, window: isize, el: &UIElement) -> Result<(), String> {
+            bring_front(window);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let walker = self.a.create_tree_walker().map_err(|e| e.to_string())?;
+            let mut cur = el.clone();
+            for _ in 0..6 {
+                if let Ok(p) = cur.get_pattern::<uiautomation::patterns::UISelectionItemPattern>() {
+                    if p.select().is_ok() {
+                        return Ok(());
+                    }
+                }
+                if let Ok(p) = cur.get_pattern::<UIInvokePattern>() {
+                    if p.invoke().is_ok() {
+                        return Ok(());
+                    }
+                }
+                match walker.get_parent(&cur) {
+                    Ok(p) => cur = p,
+                    Err(_) => break,
+                }
+            }
+            // nothing to press: click it and put the mouse back
+            let (l, t, r, b) = rect(el).ok_or("the chat has no position")?;
+            rc_open(&RcNote { text: String::new(), at: ((l + r) / 2, (t + b) / 2) });
             Ok(())
         }
     }
@@ -1003,7 +1083,7 @@ mod imp {
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::sleep(std::time::Duration::from_millis(5));
         send_enter();
     }
 
@@ -1068,14 +1148,14 @@ mod imp {
                         }
                     }
                     // opening a chat from its notification puts the cursor in the message box
-                    if since.elapsed() >= std::time::Duration::from_millis(350) {
+                    if since.elapsed() >= std::time::Duration::from_millis(200) {
                         type_plus_enter();
                         return Ok(());
                     }
                 } else {
                     rc_since = None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if rc_pid == 0 {
                 return Err("RingCentral didn't come to the front".into());
@@ -1097,6 +1177,80 @@ mod imp {
                 return Err("RingCentral lost focus".into());
             }
             type_plus_enter();
+            Ok(())
+        }
+    }
+
+
+    pub struct RcScan {
+        pub window: isize,
+        pub unread: u32,
+        pub items: Vec<(String, AxEl)>,
+    }
+
+    fn unread_in(title: &str) -> u32 {
+        title.trim().strip_prefix('(').and_then(|r| r.split(')').next()).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+    }
+
+    fn bring_front(pid: isize) {
+        if let Some(a) = app(pid) {
+            let k = cfs("AXFrontmost");
+            unsafe { AXUIElementSetAttributeValue(a.0, k.0, kCFBooleanTrue) };
+            if let Some(w) = a.el("AXMainWindow").or_else(|| a.el("AXFocusedWindow")) {
+                let raise = cfs("AXRaise");
+                unsafe { AXUIElementPerformAction(w.0, raise.0) };
+            }
+        }
+    }
+
+    impl Uia {
+        /// Everything RingCentral's window shows (woken first), plus the unread count in its title.
+        pub fn rc_scan(&self) -> Option<RcScan> {
+            let pid = window_owners().into_iter().find(|(_, n)| n.starts_with("RingCentral")).map(|(p, _)| p)?;
+            wake(pid);
+            let w = app(pid).and_then(|a| a.el("AXMainWindow").or_else(|| a.el("AXFocusedWindow")))?;
+            // unread count: the window title if it has one, else RingCentral's red badge in the Dock
+            let unread = unread_in(&w.text("AXTitle").unwrap_or_default()).max(self.dock_badge());
+            let mut items = Vec::new();
+            self.walk(&w, false, |el, n| {
+                for t in &n.words {
+                    if t.len() < 400 {
+                        items.push((t.clone(), el.clone()));
+                    }
+                }
+                Step::Go
+            });
+            Some(RcScan { window: pid, unread, items })
+        }
+
+        fn dock_badge(&self) -> u32 {
+            let Some(d) = window_owners().into_iter().find(|(_, n)| n == "Dock").and_then(|(p, _)| app(p)) else { return 0 };
+            let mut badge = 0;
+            self.walk(&d, false, |el, n| {
+                if n.role == "AXDockItem" && n.words.iter().any(|w| w.starts_with("RingCentral")) {
+                    badge = el.text("AXStatusLabel").and_then(|s| s.trim().trim_end_matches('+').parse().ok()).unwrap_or(0);
+                    return Step::Stop;
+                }
+                Step::Go
+            });
+            badge
+        }
+
+        /// Open the chat an element belongs to (press it or a parent), with RingCentral in front.
+        pub fn rc_open_item(&self, window: isize, el: &AxEl) -> Result<(), String> {
+            bring_front(window);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let press = cfs("AXPress");
+            let mut cur = Some(el.clone());
+            for _ in 0..6 {
+                let Some(c) = cur else { break };
+                if unsafe { AXUIElementPerformAction(c.0, press.0) } == 0 {
+                    return Ok(());
+                }
+                cur = c.el("AXParent");
+            }
+            let (l, t, r, b) = rect(el).ok_or("the chat has no position")?;
+            mouse_click((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
             Ok(())
         }
     }
@@ -1510,11 +1664,22 @@ mod imp {
         pub at: (i32, i32),
     }
     pub fn rc_open(_n: &RcNote) {}
+    pub struct RcScan {
+        pub window: isize,
+        pub unread: u32,
+        pub items: Vec<(String, El)>,
+    }
     impl Uia {
         pub fn rc_note(&self, _is_req: &dyn Fn(&str) -> bool, _saw: &mut dyn FnMut(String)) -> Option<RcNote> {
             None
         }
         pub fn rc_reply(&self) -> Result<(), String> {
+            Err(UNSUPPORTED.into())
+        }
+        pub fn rc_scan(&self) -> Option<RcScan> {
+            None
+        }
+        pub fn rc_open_item(&self, _window: isize, _el: &El) -> Result<(), String> {
             Err(UNSUPPORTED.into())
         }
     }

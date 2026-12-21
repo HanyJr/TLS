@@ -716,6 +716,13 @@ fn run_rc(app: AppHandle) {
     // (same text or not: every request says "request")
     let mut armed = true;
     let mut last_note: Option<(String, (i32, i32))> = None; // the notification answered last
+    // RingCentral itself (backup for when no notification shows): texts seen so far, unread count
+    let mut ever: HashSet<String> = HashSet::new();
+    let mut base_ready = false;
+    let mut prev_unread = 0u32;
+    let mut rise_at: Option<Instant> = None;
+    let mut last_scan = Instant::now() - Duration::from_secs(5);
+    let mut absorb_only = false; // next read only takes in RingCentral's new state (after a notification reply)
     let mut noticed: HashMap<String, Instant> = HashMap::new(); // notifications written to the log
     let mut last_reply: Option<Instant> = None;
     let mut was_on = false;
@@ -724,6 +731,9 @@ fn run_rc(app: AppHandle) {
         if on != was_on {
             was_on = on;
             armed = true;
+            ever.clear();
+            base_ready = false;
+            rise_at = None;
             log(&app, if on { "--- RC replies ON" } else { "--- RC replies OFF" });
         }
         if !on {
@@ -765,9 +775,54 @@ fn run_rc(app: AppHandle) {
                     }
                     Err(e) => log(&app, &format!("RC  request seen, + not sent: {e} ({short})")),
                 }
+                // the backup must not answer this same request again
+                rise_at = None;
+                absorb_only = true;
+                last_scan = Instant::now() - Duration::from_secs(5);
             }
         }
-        thread::sleep(Duration::from_millis(60));
+        // Backup: RingCentral's own chat list, twice a second. A request counts only when it is new
+        // AND RingCentral's unread count just went up, so scrolling past an old "request" does nothing.
+        if last_scan.elapsed() >= Duration::from_millis(200) {
+            last_scan = Instant::now();
+            if let Some(sc) = u.rc_scan() {
+                if sc.unread > prev_unread && !absorb_only {
+                    rise_at = Some(Instant::now());
+                }
+                prev_unread = sc.unread;
+                let fresh_request = sc.items.iter().find(|(n, _)| !ever.contains(n) && is_request(n));
+                let rising = rise_at.map(|t| t.elapsed() < Duration::from_secs(4)).unwrap_or(false);
+                let gap_ok = last_reply.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(true);
+                let mut replied = false;
+                if let (true, false, true, true, Some((text, el))) = (base_ready, absorb_only, rising, gap_ok, fresh_request) {
+                    let t0 = Instant::now();
+                    let short: String = text.chars().take(80).collect();
+                    let opened = u.rc_open_item(sc.window, el);
+                    match opened.and_then(|_| u.rc_reply()) {
+                        Ok(()) => log(&app, &format!("RC  request in RingCentral -> + sent | total {} ms ({short})", ms(t0.elapsed()))),
+                        Err(e) => log(&app, &format!("RC  request in RingCentral, + not sent: {e} ({short})")),
+                    }
+                    last_reply = Some(Instant::now());
+                    rise_at = None;
+                    // and the notification of this same request must not be answered again
+                    armed = false;
+                    last_note = u.rc_note(&is_request, &mut |_| {}).map(|n| (n.text, n.at));
+                    replied = true;
+                }
+                if ever.len() > 50_000 {
+                    ever.clear();
+                }
+                for (n, _) in &sc.items {
+                    ever.insert(n.clone());
+                }
+                if replied {
+                    last_scan = Instant::now() - Duration::from_secs(5); // re-read right away
+                }
+                base_ready = true;
+                absorb_only = false;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
