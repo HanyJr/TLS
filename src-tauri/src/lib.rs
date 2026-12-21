@@ -43,14 +43,15 @@ const LOG_NAME: &str = "LeadSniper.log";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    /// The button to watch. LeadSniper uses "New leads"; it can be changed here.
-    button: String,
+    /// No 250–400 ms wait before Confirm: press it the moment it shows up.
+    fastest: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { button: "New leads".into() }
+        Settings { fastest: false }
     }
 }
+const LEAD_BUTTON: &str = "New leads";
 
 enum Cmd {
     Hot(win::Hot),
@@ -132,7 +133,11 @@ struct Sniper {
 
 impl Sniper {
     fn button_name(&self) -> String {
-        self.app.state::<Arc<Shared>>().settings.lock().unwrap().button.clone()
+        LEAD_BUTTON.into()
+    }
+
+    fn fastest(&self) -> bool {
+        self.app.state::<Arc<Shared>>().settings.lock().unwrap().fastest
     }
 
     fn since_shot(&self) -> u64 {
@@ -315,7 +320,7 @@ impl Sniper {
                 }
             }
             self.poll_keys();
-            thread::sleep(Duration::from_millis(CONFIRM_POLL));
+            thread::sleep(Duration::from_millis(if self.fastest() { 5 } else { CONFIRM_POLL }));
         }
         if self.active {
             self.press_enter();
@@ -336,8 +341,11 @@ impl Sniper {
             self.reset_cache();
             return;
         }
-        let wait = rand_between(ENTER_AFTER.0, ENTER_AFTER.1);
-        self.sleep_keys(wait as u64);
+        // Fastest: Confirm right away. Otherwise the original 250–400 ms wait
+        let wait = if self.fastest() { 0 } else { rand_between(ENTER_AFTER.0, ENTER_AFTER.1) };
+        if wait > 0 {
+            self.sleep_keys(wait as u64);
+        }
         let how = self.confirm_box(doc);
         let t2 = seen.elapsed();
         log(&self.app, &format!("SHOT  yellow seen -> clicked in {} ms | waited {} ms | {} | total {} ms (colour {:06X})", ms(t1), wait, how, ms(t2), color));
@@ -652,14 +660,14 @@ fn toggle_main(app: &AppHandle) {
     }
 }
 
-const BAR_H: f64 = 60.0;
-const PANEL_H: f64 = 400.0;
+const BAR_H: f64 = 52.0;
+const PANEL_H: f64 = 280.0;
 
 /// The small bar, or the bar with its panel open.
 #[tauri::command]
 fn panel(app: AppHandle, open: bool) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_size(tauri::LogicalSize::new(340.0, if open { PANEL_H } else { BAR_H }));
+        let _ = w.set_size(tauri::LogicalSize::new(300.0, if open { PANEL_H } else { BAR_H }));
     }
 }
 
@@ -706,12 +714,11 @@ fn get_all(app: AppHandle) -> AllOut {
 }
 
 #[tauri::command]
-fn set_button(app: AppHandle, name: String) -> Settings {
+fn set_fastest(app: AppHandle, on: bool) -> Settings {
     let sh = app.state::<Arc<Shared>>();
-    let name = name.trim().chars().take(80).collect::<String>();
     let s = {
         let mut s = sh.settings.lock().unwrap();
-        s.button = if name.is_empty() { "New leads".into() } else { name };
+        s.fastest = on;
         s.clone()
     };
     let _ = std::fs::create_dir_all(&sh.dir);
@@ -842,7 +849,7 @@ pub fn run_app() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_all, set_button, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .invoke_handler(tauri::generate_handler![get_all, set_fastest, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
         .run(tauri::generate_context!())
         .expect("error while running Tapline Sniper");
 }
