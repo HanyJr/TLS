@@ -1,0 +1,848 @@
+//! Tapline Sniper: LeadSniper.ahk (v2.1, fast mode) as an app.
+//!
+//! On / off: Alt + S while Chrome is the active window (or the On button). A small note shows
+//!           bottom-left of Chrome for 1.5 s: "Sniper on" / "Sniper off".
+//! Check:    Alt + Shift + S shows what the app can see (or the Check button).
+//!
+//! When the "New leads" button turns yellow: one click, a short 250–400 ms wait, then Confirm
+//! (or Enter). Never more than once every 3 seconds. The button is found once, then only its
+//! colour is watched (every ~20 ms). Every attempt is timed in LeadSniper.log.
+//! "Please add at least one PQ" / "lead limit reached" turn the sniper off. When a lead is
+//! assigned to you, "Take lead request" is pressed once. Pop-ups are left visible.
+
+mod rules;
+mod win;
+
+use rules::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+
+// ---------- settings (same numbers as LeadSniper.ahk) ----------
+const GAP_MS: u64 = 3000; // at most one click + Confirm every 3 seconds
+const ENTER_AFTER: (u32, u32) = (250, 400); // wait after the click before Confirm / Enter
+const CONFIRM_WAIT: u64 = 2000; // keep looking for the "Are you sure…?" box this long
+const CONFIRM_POLL: u64 = 20; // look for Confirm this often (ms)
+const TAKE_REQUEST: (u32, u32) = (200, 600); // "Take lead request" this many ms after a win
+const TAKE_RETRY: u64 = 5000; // keep trying "Take lead request" this long
+const CHECK_MS: u64 = 20; // how often to look at the button colour
+const REVALIDATE_MS: u64 = 1000; // how often to re-check the button position and page address
+const TOAST_MS: u64 = 250; // how often to read pop-ups
+const SHOW_MS: u64 = 1500; // how long the on/off note stays
+const LOG_NAME: &str = "LeadSniper.log";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// The button to watch. LeadSniper uses "New leads"; it can be changed here.
+    button: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { button: "New leads".into() }
+    }
+}
+
+enum Cmd {
+    Hot(win::Hot),
+    Toggle,
+    Check,
+}
+
+struct Shared {
+    dir: PathBuf,
+    settings: Mutex<Settings>,
+    active: AtomicBool,
+    pill_gen: AtomicU64,
+    tx: Mutex<Option<Sender<Cmd>>>,
+    tray_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+fn now_stamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+fn rand_between(a: u32, b: u32) -> u32 {
+    // Random(a, b) — inclusive. Seeded from the precise clock.
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
+    let mut x = n ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    a + (x % (b - a + 1) as u64) as u32
+}
+
+fn ms(d: Duration) -> u128 {
+    d.as_millis()
+}
+
+// ---------- log ----------
+
+fn log(app: &AppHandle, text: &str) {
+    let line = format!("{}  {}", now_stamp(), text);
+    let sh = app.state::<Arc<Shared>>();
+    let _ = std::fs::create_dir_all(&sh.dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(sh.dir.join(LOG_NAME)) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+    let _ = app.emit("log", line);
+}
+
+// ---------- the sniper (one thread, like the AHK timers) ----------
+
+struct Take {
+    at: Instant,
+    deadline: Option<Instant>,
+}
+
+struct Sniper {
+    app: AppHandle,
+    u: win::Uia,
+    active: bool,
+    last_shot: Option<Instant>,
+    chrome: isize, // the Chrome window the sniper is locked to
+    handled: HashSet<String>,
+    seen_toasts: HashMap<String, Instant>,
+    stale_stop: bool,
+    class_works: bool,
+    takes: Vec<Take>,
+    // cached page / button (so each check is just one pixel read)
+    c_doc: Option<win::El>,
+    c_btn: Option<win::El>,
+    c_rect: (i32, i32, i32, i32),
+    c_x: i32,
+    c_y: i32,
+    c_title: String,
+    c_allowed: bool,
+    c_checked: Option<Instant>,
+    last_toast: Instant,
+    rx: Option<Receiver<Cmd>>,
+    pending: Vec<Cmd>,
+}
+
+impl Sniper {
+    fn button_name(&self) -> String {
+        self.app.state::<Arc<Shared>>().settings.lock().unwrap().button.clone()
+    }
+
+    fn since_shot(&self) -> u64 {
+        self.last_shot.map(|t| t.elapsed().as_millis() as u64).unwrap_or(u64::MAX)
+    }
+
+    // ----- on / off -----
+    fn toggle(&mut self, hwnd: isize) {
+        if !self.active {
+            self.chrome = hwnd; // lock to this Chrome window
+        }
+        self.set_active(!self.active, "");
+    }
+
+    fn set_active(&mut self, on: bool, reason: &str) {
+        if on == self.active {
+            return;
+        }
+        if on && !win::exists(self.chrome) {
+            let _ = self.app.emit("note", "Open the leads page in Chrome first, then press Alt + S there.");
+            return;
+        }
+        self.active = on;
+        if on {
+            win::wake(self.chrome);
+            self.reset_cache();
+            if let Some(doc) = self.get_doc(0) {
+                let texts = self.toast_texts(&doc);
+                if !stop_visible(&texts) {
+                    self.stale_stop = false;
+                }
+            } else {
+                self.stale_stop = false;
+            }
+        }
+        let sh = self.app.state::<Arc<Shared>>();
+        sh.active.store(on, Ordering::SeqCst);
+        tray_state(&self.app, on);
+        log(&self.app, &format!("--- turned {}{}", if on { "ON" } else { "OFF" }, if reason.is_empty() { String::new() } else { format!(" ({reason})") }));
+        notify(&self.app, on, self.chrome);
+        let _ = self.app.emit("state", State { active: on, window: if on { win::title(self.chrome) } else { String::new() } });
+    }
+
+    // ----- reading the Chrome page -----
+    fn get_doc(&self, hwnd: isize) -> Option<win::El> {
+        let h = if hwnd != 0 { hwnd } else { self.chrome };
+        if h == 0 || !win::exists(h) {
+            return None;
+        }
+        self.u.doc(h)
+    }
+
+    fn on_allowed_page(&self, doc: &win::El) -> bool {
+        allowed_url(&self.u.url(doc)) // if the URL can't be read, don't block
+    }
+
+    fn find_lead_button(&self, doc: &win::El) -> Option<win::El> {
+        self.u.button(doc, &self.button_name(), true)
+    }
+
+    fn reset_cache(&mut self) {
+        self.c_doc = None;
+        self.c_btn = None;
+        self.c_rect = (0, 0, 0, 0);
+        self.c_checked = None;
+    }
+
+    /// false if the button's position couldn't be read (an error in the AHK version)
+    fn set_button(&mut self, btn: win::El) -> bool {
+        let Some(r) = win::rect(&btn) else {
+            self.c_btn = None;
+            return false;
+        };
+        if r.2 - r.0 < 10 {
+            self.c_btn = None;
+            return true;
+        }
+        self.c_rect = r;
+        self.c_x = r.0 + 4; // just inside the left edge, off the text
+        self.c_y = r.1 + (r.3 - r.1) / 2;
+        self.c_btn = Some(btn);
+        true
+    }
+
+    /// Slow path: find the page and the button again (only when needed)
+    fn refresh(&mut self) {
+        self.reset_cache();
+        self.c_checked = Some(Instant::now());
+        self.c_title = win::title(self.chrome);
+        let Some(doc) = self.get_doc(0) else { return };
+        self.c_allowed = self.on_allowed_page(&doc);
+        if self.c_allowed {
+            if let Some(btn) = self.find_lead_button(&doc) {
+                self.set_button(btn);
+            }
+        }
+        self.c_doc = Some(doc);
+    }
+
+    /// Cheap check once a second: page address + button position
+    fn revalidate(&mut self) {
+        self.c_checked = Some(Instant::now());
+        if let (Some(btn), Some(doc)) = (self.c_btn.clone(), self.c_doc.as_ref()) {
+            self.c_allowed = self.on_allowed_page(doc);
+            if self.set_button(btn) && self.c_btn.is_some() {
+                return;
+            }
+        }
+        self.refresh();
+    }
+
+    // ----- main loop: every ~20 ms, just one pixel read -----
+    fn lead_tick(&mut self) {
+        if !self.active || self.since_shot() < GAP_MS {
+            return;
+        }
+        if !win::exists(self.chrome) {
+            // Chrome window closed
+            self.set_active(false, "Chrome window closed");
+            return;
+        }
+        if win::minimized(self.chrome) {
+            return; // minimized: nothing to see
+        }
+        if win::title(self.chrome) != self.c_title {
+            self.reset_cache(); // page or tab changed
+        }
+        if self.c_checked.map(|t| t.elapsed() > Duration::from_millis(REVALIDATE_MS)).unwrap_or(true) {
+            self.revalidate();
+        }
+        let Some(btn) = self.c_btn.clone() else { return };
+        if !self.c_allowed {
+            return;
+        }
+        if !win::point_is(self.chrome, self.c_x, self.c_y) {
+            return;
+        }
+        let seen = Instant::now();
+        let Some(c) = win::pixel(self.c_x, self.c_y) else { return };
+        if !is_yellow(c) {
+            return;
+        }
+        // Looks ready. One quick check that the button hasn't moved, then fire.
+        match win::rect(&btn) {
+            None => {
+                self.reset_cache();
+                return;
+            }
+            Some(r) if r != self.c_rect => {
+                self.set_button(btn); // moved: re-aim, try again next tick
+                return;
+            }
+            _ => {}
+        }
+        let Some(doc) = self.c_doc.clone() else { return };
+        self.shoot(&btn, &doc, seen, c);
+    }
+
+    // ----- taking a lead -----
+    fn find_confirm(&self, doc: &win::El) -> Option<win::El> {
+        self.u.button_last(doc, "Confirm").filter(win::usable) // fast exact-name search
+    }
+
+    fn press_enter(&self) {
+        // A real Enter key. Only sent straight to Chrome so it never lands in another app.
+        if win::foreground() == self.chrome {
+            win::send_enter();
+        } else {
+            win::post_enter(self.chrome);
+        }
+    }
+
+    fn confirm_box(&mut self, doc: &win::El) -> String {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(CONFIRM_WAIT);
+        while self.active && Instant::now() < deadline {
+            if let Some(ok) = self.find_confirm(doc) {
+                if win::click(&ok).is_ok() {
+                    return format!("Confirm pressed {} ms after the wait", ms(start.elapsed()));
+                }
+            }
+            self.poll_keys();
+            thread::sleep(Duration::from_millis(CONFIRM_POLL));
+        }
+        if self.active {
+            self.press_enter();
+            return "Confirm not found in 2 s, Enter sent".into();
+        }
+        "stopped before Confirm".into()
+    }
+
+    fn shoot(&mut self, btn: &win::El, doc: &win::El, seen: Instant, color: u32) {
+        if !self.active {
+            return;
+        }
+        self.last_shot = Some(Instant::now());
+        let clicked = win::click(btn);
+        let t1 = seen.elapsed();
+        if let Err(e) = clicked {
+            log(&self.app, &format!("click failed: {e}"));
+            self.reset_cache();
+            return;
+        }
+        let wait = rand_between(ENTER_AFTER.0, ENTER_AFTER.1);
+        self.sleep_keys(wait as u64);
+        let how = self.confirm_box(doc);
+        let t2 = seen.elapsed();
+        log(&self.app, &format!("SHOT  yellow seen -> clicked in {} ms | waited {} ms | {} | total {} ms (colour {:06X})", ms(t1), wait, how, ms(t2), color));
+    }
+
+    // ----- pop-ups (only while on; left visible) -----
+
+    /// Reads the text of all pop-ups by their class name (fast). If Chrome doesn't show class
+    /// names, falls back to a slower text search, but only in the few seconds after a click.
+    fn toast_texts(&mut self, doc: &win::El) -> Vec<String> {
+        let out = self.u.texts_by_class(doc, "v-toast__text");
+        if !out.is_empty() {
+            self.class_works = true;
+            return out;
+        }
+        if !self.class_works && self.since_shot() < 5000 {
+            return self.u.texts_by_name(doc, TOAST_PARTS).into_iter().filter(|t| lead_number(t).is_some() || is_stop(t)).collect();
+        }
+        out
+    }
+
+    fn toast_tick(&mut self) {
+        if !self.active {
+            return;
+        }
+        let doc = match self.c_doc.clone().or_else(|| self.get_doc(0)) {
+            Some(d) => d,
+            None => return,
+        };
+        let texts = self.toast_texts(&doc);
+        for text in &texts {
+            // "New lead #1234 was assigned to you" -> press "Take lead request" once per lead
+            if let Some(n) = lead_number(text) {
+                if self.handled.insert(n.clone()) {
+                    log(&self.app, &format!("WON lead #{n}"));
+                    self.takes.push(Take { at: Instant::now() + Duration::from_millis(rand_between(TAKE_REQUEST.0, TAKE_REQUEST.1) as u64), deadline: None });
+                }
+            } else if !self.seen_toasts.contains_key(text) {
+                self.seen_toasts.insert(text.clone(), Instant::now());
+                log(&self.app, &format!("message: {text}")); // e.g. "already taken" -> tells us why a try failed
+            }
+        }
+        // forget old messages after a minute
+        self.seen_toasts.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+
+        // No lead can be taken right now -> switch off
+        if stop_visible(&texts) {
+            if !self.stale_stop {
+                self.stale_stop = true;
+                self.set_active(false, "stop message");
+            }
+        } else {
+            self.stale_stop = false;
+        }
+    }
+
+    /// "Take lead request": runs on its own timer, even after the sniper turned off.
+    fn take_tick(&mut self) {
+        let now = Instant::now();
+        let mut keep = Vec::new();
+        for mut t in std::mem::take(&mut self.takes) {
+            if t.at > now {
+                keep.push(t);
+                continue;
+            }
+            let deadline = *t.deadline.get_or_insert(now + Duration::from_millis(TAKE_RETRY));
+            let pressed = self
+                .get_doc(0)
+                .and_then(|doc| self.u.button(&doc, "Take lead request", true))
+                .filter(win::enabled)
+                .map(|b| win::click(&b).is_ok())
+                .unwrap_or(false);
+            if pressed {
+                log(&self.app, "Take lead request pressed");
+            } else if Instant::now() < deadline {
+                t.at = Instant::now() + Duration::from_millis(100);
+                keep.push(t);
+            }
+        }
+        self.takes = keep;
+    }
+
+    // ----- check (Alt + Shift + S) -----
+    fn diagnose(&mut self, hwnd: isize) {
+        let hwnd = if hwnd != 0 { hwnd } else { win::front_chrome() };
+        let log_path = self.app.state::<Arc<Shared>>().dir.join(LOG_NAME).display().to_string();
+        let out = |lines: Vec<String>| {
+            show_main(&self.app);
+            let _ = self.app.emit("check", lines);
+        };
+        if hwnd == 0 {
+            return out(vec!["Can't find a Chrome window. Open the leads page in Chrome.".into()]);
+        }
+        win::wake(hwnd);
+        thread::sleep(Duration::from_millis(300));
+        let Some(doc) = self.get_doc(hwnd) else {
+            return out(vec!["Can't read this Chrome page yet. Wait a second and try again.".into()]);
+        };
+        let url = self.u.url(&doc);
+        let name = self.button_name();
+        let mut btn_info = "not found".to_string();
+        if let Some(btn) = self.find_lead_button(&doc) {
+            let r = win::rect(&btn).unwrap_or((0, 0, 0, 0));
+            let c = if r.2 - r.0 >= 10 { win::pixel(r.0 + 4, r.1 + (r.3 - r.1) / 2) } else { None };
+            btn_info = format!(
+                "found  |  name: {}  |  colour: {}  |  {}",
+                win::name(&btn),
+                c.map(|c| format!("{c:06X}")).unwrap_or("?".into()),
+                if c.map(is_yellow).unwrap_or(false) { "READY (yellow)" } else { "not ready (grey)" }
+            );
+        }
+        let t0 = Instant::now();
+        let conf = self.find_confirm(&doc).is_some();
+        let took = ms(t0.elapsed());
+        let take = self.u.button(&doc, "Take lead request", true).is_some();
+        out(vec![
+            format!("Page: {}", if url.is_empty() { "(couldn't read the address)".into() } else { url.clone() }),
+            format!("Allowed page: {}", if allowed_url(&url) { "yes" } else { "no" }),
+            format!("Sniper: {}", if self.active { "on" } else { "off" }),
+            String::new(),
+            format!("'{name}' button: {btn_info}"),
+            format!("'Take lead request' button: {}", if take { "found" } else { "not found" }),
+            format!("Confirm box: {}  (search took {took} ms)", if conf { "found" } else { "not on screen" }),
+            String::new(),
+            format!("Log file: {log_path}"),
+        ]);
+    }
+
+    // ----- keys and buttons -----
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Hot(win::Hot::Toggle(h)) => self.toggle(h),
+            Cmd::Hot(win::Hot::Check(h)) => self.diagnose(h),
+            Cmd::Toggle => {
+                let h = if self.active { self.chrome } else { win::front_chrome() };
+                self.toggle(h);
+            }
+            Cmd::Check => self.diagnose(0),
+        }
+    }
+
+    /// Alt+S can switch the sniper off while it waits (like an AHK hotkey interrupting).
+    fn poll_keys(&mut self) {
+        let rx = self.rx_take();
+        if let Some(rx) = rx.as_ref() {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Cmd::Hot(win::Hot::Toggle(_)) | Cmd::Toggle if self.active => self.set_active(false, ""),
+                    other => self.pending.push(other),
+                }
+            }
+        }
+        self.rx_put(rx);
+    }
+
+    fn sleep_keys(&mut self, total: u64) {
+        let end = Instant::now() + Duration::from_millis(total);
+        while Instant::now() < end {
+            self.poll_keys();
+            thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+        }
+    }
+}
+
+// The receiver lives next to the sniper so poll_keys can reach it while a shot is in progress.
+impl Sniper {
+    fn rx_take(&mut self) -> Option<Receiver<Cmd>> {
+        self.rx.take()
+    }
+    fn rx_put(&mut self, rx: Option<Receiver<Cmd>>) {
+        self.rx = rx;
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct State {
+    active: bool,
+    window: String,
+}
+
+fn run_sniper(app: AppHandle, rx: Receiver<Cmd>) {
+    let u = match win::Uia::new() {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = app.emit("note", e);
+            // still drain commands so the buttons answer
+            while let Ok(_cmd) = rx.recv() {
+                let _ = app.emit("note", "Tapline Sniper works on Windows only.");
+            }
+            return;
+        }
+    };
+    win::fine_timer(true); // 1 ms timer precision
+    let mut s = Sniper {
+        app,
+        u,
+        active: false,
+        last_shot: None,
+        chrome: 0,
+        handled: HashSet::new(),
+        seen_toasts: HashMap::new(),
+        stale_stop: false,
+        class_works: false,
+        takes: Vec::new(),
+        c_doc: None,
+        c_btn: None,
+        c_rect: (0, 0, 0, 0),
+        c_x: 0,
+        c_y: 0,
+        c_title: String::new(),
+        c_allowed: false,
+        c_checked: None,
+        last_toast: Instant::now(),
+        rx: Some(rx),
+        pending: Vec::new(),
+    };
+    loop {
+        for cmd in std::mem::take(&mut s.pending) {
+            s.handle(cmd);
+        }
+        let wait = Duration::from_millis(if s.active || !s.takes.is_empty() { CHECK_MS } else { 100 });
+        let got = s.rx.as_ref().map(|rx| rx.recv_timeout(wait));
+        match got {
+            Some(Ok(cmd)) => {
+                s.handle(cmd);
+                continue;
+            }
+            Some(Err(RecvTimeoutError::Disconnected)) | None => break,
+            Some(Err(RecvTimeoutError::Timeout)) => {}
+        }
+        s.lead_tick();
+        if s.last_toast.elapsed() >= Duration::from_millis(TOAST_MS) {
+            s.last_toast = Instant::now();
+            s.toast_tick();
+        }
+        s.take_tick();
+    }
+    win::fine_timer(false);
+}
+
+// ---------- note (shows for 1.5 s, then hides) ----------
+
+fn notify(app: &AppHandle, on: bool, chrome: isize) {
+    let Some(pill) = app.get_webview_window("pill") else { return };
+    let _ = pill.emit("pill", on);
+    let scale = pill.scale_factor().unwrap_or(1.0);
+    let (x, y) = match win::window_rect(chrome) {
+        Some((l, _, _, b)) => (l + (16.0 * scale) as i32, b - ((58.0 + 30.0) * scale) as i32),
+        None => ((16.0 * scale) as i32, 600),
+    };
+    #[cfg(target_os = "windows")]
+    if let Ok(h) = pill.hwnd() {
+        win::show_no_activate(h.0 as isize, x, y);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pill.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = pill.show();
+    }
+    let sh = app.state::<Arc<Shared>>();
+    let gen = sh.pill_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let app2 = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(SHOW_MS));
+        if app2.state::<Arc<Shared>>().pill_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Some(p) = app2.get_webview_window("pill") {
+            #[cfg(target_os = "windows")]
+            if let Ok(h) = p.hwnd() {
+                win::hide(h.0 as isize);
+                return;
+            }
+            let _ = p.hide();
+        }
+    });
+}
+
+fn tray_state(app: &AppHandle, on: bool) {
+    let sh = app.state::<Arc<Shared>>();
+    if let Some(item) = sh.tray_item.lock().unwrap().as_ref() {
+        let _ = item.set_text(if on { "Turn Sniper off" } else { "Turn Sniper on" });
+    }
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_tooltip(Some(format!("Tapline Sniper ({})", if on { "on" } else { "off" })));
+    }
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_skip_taskbar(false);
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Hidden: gone from the taskbar, only the tray icon is left.
+fn hide_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_skip_taskbar(true);
+        let _ = w.hide();
+    }
+}
+
+fn toggle_main(app: &AppHandle) {
+    let visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
+    if visible {
+        hide_main(app)
+    } else {
+        show_main(app)
+    }
+}
+
+const BAR_H: f64 = 60.0;
+const PANEL_H: f64 = 400.0;
+
+/// The small bar, or the bar with its panel open.
+#[tauri::command]
+fn panel(app: AppHandle, open: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_size(tauri::LogicalSize::new(340.0, if open { PANEL_H } else { BAR_H }));
+    }
+}
+
+#[tauri::command]
+fn hide(app: AppHandle) {
+    hide_main(&app);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+fn send(app: &AppHandle, cmd: Cmd) {
+    if let Some(tx) = app.state::<Arc<Shared>>().tx.lock().unwrap().as_ref() {
+        let _ = tx.send(cmd);
+    }
+}
+
+// ---------- commands for the window ----------
+
+#[derive(Serialize)]
+struct AllOut {
+    settings: Settings,
+    active: bool,
+    platform: &'static str,
+    version: String,
+    hotkeys: bool,
+    log_path: String,
+}
+
+#[tauri::command]
+fn get_all(app: AppHandle) -> AllOut {
+    let sh = app.state::<Arc<Shared>>().inner().clone();
+    let settings = sh.settings.lock().unwrap().clone();
+    AllOut {
+        settings,
+        active: sh.active.load(Ordering::SeqCst),
+        platform: if cfg!(target_os = "windows") { "win" } else { "other" },
+        version: app.package_info().version.to_string(),
+        hotkeys: HOTKEYS_OK.load(Ordering::SeqCst),
+        log_path: sh.dir.join(LOG_NAME).display().to_string(),
+    }
+}
+
+#[tauri::command]
+fn set_button(app: AppHandle, name: String) -> Settings {
+    let sh = app.state::<Arc<Shared>>();
+    let name = name.trim().chars().take(80).collect::<String>();
+    let s = {
+        let mut s = sh.settings.lock().unwrap();
+        s.button = if name.is_empty() { "New leads".into() } else { name };
+        s.clone()
+    };
+    let _ = std::fs::create_dir_all(&sh.dir);
+    let _ = std::fs::write(sh.dir.join("settings.json"), serde_json::to_string_pretty(&s).unwrap_or_default());
+    s
+}
+
+#[tauri::command]
+fn toggle(app: AppHandle) {
+    send(&app, Cmd::Toggle);
+}
+
+#[tauri::command]
+fn check(app: AppHandle) {
+    send(&app, Cmd::Check);
+}
+
+#[tauri::command]
+fn read_log(app: AppHandle) -> Vec<String> {
+    let path = app.state::<Arc<Shared>>().dir.join(LOG_NAME);
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(300)..].iter().map(|s| s.to_string()).collect()
+}
+
+#[tauri::command]
+fn show_log_file(app: AppHandle) -> Result<(), String> {
+    let path = app.state::<Arc<Shared>>().dir.join(LOG_NAME);
+    if !path.exists() {
+        let _ = std::fs::write(&path, "");
+    }
+    app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_log(app: AppHandle) {
+    let _ = std::fs::write(app.state::<Arc<Shared>>().dir.join(LOG_NAME), "");
+}
+
+static HOTKEYS_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn run_app() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let dir = app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let settings: Settings = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let (tx, rx) = channel::<Cmd>();
+            let shared = Arc::new(Shared {
+                dir,
+                settings: Mutex::new(settings),
+                active: AtomicBool::new(false),
+                pill_gen: AtomicU64::new(0),
+                tx: Mutex::new(Some(tx.clone())),
+                tray_item: Mutex::new(None),
+            });
+            app.manage(shared.clone());
+            let handle = app.handle().clone();
+
+            // Alt+S / Alt+Shift+S while Chrome is active -> the sniper thread
+            let (htx, hrx) = channel::<win::Hot>();
+            HOTKEYS_OK.store(win::start_hotkeys(htx).is_ok(), Ordering::SeqCst);
+            let tx2 = tx.clone();
+            thread::spawn(move || {
+                while let Ok(h) = hrx.recv() {
+                    if tx2.send(Cmd::Hot(h)).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let h2 = handle.clone();
+            thread::spawn(move || run_sniper(h2, rx));
+
+            // Tray: the sniper keeps running when the window is closed
+            let show_i = MenuItem::with_id(app, "show", "Show Tapline Sniper", true, None::<&str>)?;
+            let on_i = MenuItem::with_id(app, "toggle", "Turn Sniper on", true, None::<&str>)?;
+            let check_i = MenuItem::with_id(app, "check", "Check the page", true, None::<&str>)?;
+            let log_i = MenuItem::with_id(app, "log", "Show log file", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &on_i, &check_i, &log_i, &sep, &quit_i])?;
+            *shared.tray_item.lock().unwrap() = Some(on_i.clone());
+            let mut tray = TrayIconBuilder::with_id("main")
+                .menu(&menu)
+                .tooltip("Tapline Sniper (off)")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "toggle" => send(app, Cmd::Toggle),
+                    "check" => send(app, Cmd::Check),
+                    "log" => {
+                        let _ = show_log_file(app.clone());
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        toggle_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            if let Some(p) = app.get_webview_window("pill") {
+                let _ = p.set_ignore_cursor_events(true); // click-through
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // closing or minimizing keeps the sniper running, hidden in the tray only
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        hide_main(window.app_handle());
+                    }
+                    WindowEvent::Resized(_) => {
+                        if window.is_minimized().unwrap_or(false) {
+                            let _ = window.unminimize();
+                            hide_main(window.app_handle());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![get_all, set_button, toggle, check, read_log, show_log_file, clear_log, panel, hide, quit])
+        .run(tauri::generate_context!())
+        .expect("error while running Tapline Sniper");
+}
