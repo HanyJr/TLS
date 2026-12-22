@@ -585,6 +585,21 @@ mod imp {
         el.is_enabled().unwrap_or(false)
     }
 
+    /// A real mouse click in the middle of the element; the cursor goes back where it was.
+    pub fn real_click(el: &UIElement) -> Result<(), String> {
+        let (l, t, r, b) = rect(el).ok_or("no position")?;
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            let had = GetCursorPos(&mut p) != 0;
+            mouse_click((l + r) / 2, (t + b) / 2);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if had {
+                SetCursorPos(p.x, p.y);
+            }
+        }
+        Ok(())
+    }
+
     /// Element.Click() from UIA.ahk: Invoke, then Toggle, then the default action, then a real click.
     pub fn click(el: &UIElement) -> Result<(), String> {
         if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
@@ -646,6 +661,14 @@ mod imp {
         /// FindLast(doc, {Type: "Button", Name: text}): exact name, searched from the end of the page.
         pub fn button_near(&self, _doc: &UIElement, _text: &str) -> Option<UIElement> {
             None
+        }
+
+        /// Names of the buttons on the page (for the log, when Confirm can't be found).
+        pub fn button_names(&self, doc: &UIElement) -> Vec<String> {
+            let Ok(cond) = self.a.create_property_condition(UIProperty::ControlType, Variant::from(ControlType::Button as i32), None) else { return Vec::new() };
+            let mut v: Vec<String> = doc.find_all(TreeScope::Descendants, &cond).map(|all| all.iter().map(name).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
+            v.dedup();
+            v.into_iter().rev().take(40).collect()
         }
 
         pub fn button_last(&self, doc: &UIElement, text: &str) -> Option<UIElement> {
@@ -786,6 +809,9 @@ mod imp {
         fn CGImageGetAlphaInfo(img: Ref) -> u32;
         fn CGEventCreateKeyboardEvent(src: Ref, key: u16, down: bool) -> Ref;
         fn CGEventCreateMouseEvent(src: Ref, kind: u32, at: Point, button: u32) -> Ref;
+        fn CGEventCreate(src: Ref) -> Ref;
+        fn CGEventGetLocation(ev: Ref) -> Point;
+        fn CGWarpMouseCursorPosition(at: Point) -> i32;
         fn CGEventPost(tap: u32, ev: Ref);
         fn CGEventPostToPid(pid: i32, ev: Ref);
         fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, cb: TapCallback, info: *mut c_void) -> Ref;
@@ -1078,6 +1104,20 @@ mod imp {
                 unsafe { CGEventPost(0, e.0) };
             }
         }
+    }
+    /// A real mouse click in the middle of the element; the cursor goes back where it was.
+    pub fn real_click(el: &AxEl) -> Result<(), String> {
+        let (l, t, r, b) = rect(el).ok_or("no position")?;
+        unsafe {
+            let here = Cf(CGEventCreate(std::ptr::null()));
+            let back = if here.0.is_null() { None } else { Some(CGEventGetLocation(here.0)) };
+            mouse_click((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if let Some(p) = back {
+                CGWarpMouseCursorPosition(p);
+            }
+        }
+        Ok(())
     }
     pub fn fine_timer(_on: bool) {}
     #[allow(dead_code)]
@@ -1405,6 +1445,24 @@ mod imp {
                 }
             }
             None
+        }
+
+        /// Names of the buttons on the page (for the log, when Confirm can't be found).
+        pub fn button_names(&self, doc: &AxEl) -> Vec<String> {
+            let mut v: Vec<String> = Vec::new();
+            self.walk(doc, true, |_, n| {
+                if n.role == "AXButton" {
+                    let label = n.words.iter().find(|w| !w.trim().is_empty()).cloned().unwrap_or_else(|| "(no name)".into());
+                    if !v.contains(&label) {
+                        v.push(label);
+                    }
+                    if v.len() >= 40 {
+                        return Step::Stop;
+                    }
+                }
+                Step::Go
+            });
+            v
         }
 
         fn button_in(&self, root: &AxEl, text: &str, limit: usize) -> Option<AxEl> {
@@ -1776,6 +1834,9 @@ mod imp {
         pub fn button_near(&self, _d: &El, _t: &str) -> Option<El> {
             None
         }
+        pub fn button_names(&self, _d: &El) -> Vec<String> {
+            Vec::new()
+        }
         pub fn button_last(&self, _d: &El, _t: &str) -> Option<El> {
             None
         }
@@ -1791,6 +1852,9 @@ mod imp {
     }
     pub fn name(_e: &El) -> String {
         String::new()
+    }
+    pub fn real_click(_e: &El) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
     }
     pub fn usable(_e: &El) -> bool {
         false

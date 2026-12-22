@@ -325,15 +325,21 @@ impl Sniper {
         }
     }
 
-    fn confirm_box(&mut self, doc: &win::El) -> String {
+    fn confirm_box(&mut self, doc: &win::El, btn: &win::El) -> String {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(CONFIRM_WAIT);
         let mut round = 0u32;
+        let mut real_clicked = false;
         while self.active && Instant::now() < deadline {
             round += 1;
+            // Mac: no box after 0.8 s -> the page may not have taken the press; click it for real once
+            if cfg!(target_os = "macos") && !real_clicked && start.elapsed() >= Duration::from_millis(800) {
+                real_clicked = true;
+                let _ = win::real_click(btn);
+            }
             if let Some(ok) = self.find_confirm_quick(doc, round) {
                 if win::click(&ok).is_ok() {
-                    return format!("Confirm pressed {} ms after the wait", ms(start.elapsed()));
+                    return format!("Confirm pressed {} ms after the wait{}", ms(start.elapsed()), if real_clicked { " (after a real click)" } else { "" });
                 }
             }
             self.poll_keys();
@@ -341,7 +347,13 @@ impl Sniper {
         }
         if self.active {
             self.press_enter();
-            return format!("Confirm not found in {} s, Enter sent", CONFIRM_WAIT / 1000);
+            let names = self.u.button_names(doc);
+            return format!(
+                "Confirm not found in {} s, Enter sent{} | buttons on the page: {}",
+                CONFIRM_WAIT / 1000,
+                if real_clicked { " (real click tried too)" } else { "" },
+                if names.is_empty() { "none readable".into() } else { names.join(" | ") }
+            );
         }
         "stopped before Confirm".into()
     }
@@ -363,7 +375,7 @@ impl Sniper {
         if wait > 0 {
             self.sleep_keys(wait as u64);
         }
-        let how = self.confirm_box(doc);
+        let how = self.confirm_box(doc, btn);
         let t2 = seen.elapsed();
         log(&self.app, &format!("SHOT  yellow seen -> clicked in {} ms | waited {} ms | {} | total {} ms (colour {:06X})", ms(t1), wait, how, ms(t2), color));
     }
