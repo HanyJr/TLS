@@ -1162,6 +1162,11 @@ mod imp {
         out
     }
 
+    /// Button text as Chrome gives it on a Mac: may have spaces around it, or be in another case.
+    fn same(w: &str, text: &str) -> bool {
+        w.trim().eq_ignore_ascii_case(text.trim())
+    }
+
     fn rc_pid_any() -> Option<isize> {
         window_owners().into_iter().find(|(_, n)| n.starts_with("RingCentral")).map(|(p, _)| p)
     }
@@ -1474,7 +1479,7 @@ mod imp {
                     return None;
                 }
                 let Some(n) = self.node(&e) else { continue };
-                if n.role == "AXButton" && n.words.iter().any(|w| w == text) {
+                if n.role == "AXButton" && n.words.iter().any(|w| same(w, text)) {
                     return Some(e);
                 }
                 stack.extend(n.kids);
@@ -1732,12 +1737,12 @@ mod imp {
 
         /// A button by name: `substring` = matchmode "Substring" (same case), otherwise the exact name.
         pub fn button(&self, doc: &AxEl, text: &str, substring: bool) -> Option<AxEl> {
-            self.find_button(doc, false, |w| if substring { w.contains(text) } else { w == text })
+            self.find_button(doc, false, |w| if substring { w.to_lowercase().contains(&text.to_lowercase()) } else { same(w, text) })
         }
 
         /// FindLast(doc, {Type: "Button", Name: text}): exact name, searched from the end of the page.
         pub fn button_last(&self, doc: &AxEl, text: &str) -> Option<AxEl> {
-            self.find_button(doc, true, |w| w == text)
+            self.find_button(doc, true, |w| same(w, text))
         }
 
         /// The text of every element whose class contains `class` (Chrome shows classes as AXDOMClassList).
