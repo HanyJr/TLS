@@ -154,7 +154,7 @@ fn words_of(s: &str) -> Vec<String> {
 /// a supervisor's full name, or starts with a CS first name ("Chad Moore", "Chad: request").
 pub fn rc_employee(lines: &[String]) -> Option<String> {
     for line in lines {
-        for part in line.split([':', '\n']) {
+        for part in line.split([':', ',', '\n']) {
             let w = words_of(part);
             if w.is_empty() {
                 continue;
