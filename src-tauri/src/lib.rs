@@ -332,14 +332,15 @@ impl Sniper {
         let mut real_clicked = false;
         while self.active && Instant::now() < deadline {
             round += 1;
-            // Mac: no box after 0.8 s -> the page may not have taken the press; click it for real once
+            // Mac: no box after 0.8 s -> the click may have missed; try once more (background press)
             if cfg!(target_os = "macos") && !real_clicked && start.elapsed() >= Duration::from_millis(800) {
                 real_clicked = true;
-                let _ = win::real_click(btn);
+                let _ = win::click(btn);
             }
             if let Some(ok) = self.find_confirm_quick(doc, round) {
-                if win::click(&ok).is_ok() {
-                    return format!("Confirm pressed {} ms after the wait{}", ms(start.elapsed()), if real_clicked { " (after a real click)" } else { "" });
+                let pressed = if cfg!(target_os = "macos") { win::real_click(&ok).or_else(|_| win::click(&ok)) } else { win::click(&ok) };
+                if pressed.is_ok() {
+                    return format!("Confirm pressed {} ms after the wait{}", ms(start.elapsed()), if real_clicked { " (after a second press)" } else { "" });
                 }
             }
             self.poll_keys();
@@ -351,7 +352,7 @@ impl Sniper {
             return format!(
                 "Confirm not found in {} s, Enter sent{} | buttons on the page: {}",
                 CONFIRM_WAIT / 1000,
-                if real_clicked { " (real click tried too)" } else { "" },
+                if real_clicked { " (pressed twice)" } else { "" },
                 if names.is_empty() { "none readable".into() } else { names.join(" | ") }
             );
         }
@@ -363,7 +364,9 @@ impl Sniper {
             return;
         }
         self.last_shot = Some(Instant::now());
-        let clicked = win::click(btn);
+        // Mac: Chrome (159+) says yes to a background press on a web page button but doesn't click it,
+        // so a real click there (the cursor goes straight back). TLS already checked Chrome is on top.
+        let clicked = if cfg!(target_os = "macos") { win::real_click(btn).or_else(|_| win::click(btn)) } else { win::click(btn) };
         let t1 = seen.elapsed();
         if let Err(e) = clicked {
             log(&self.app, &format!("click failed: {e}"));
@@ -445,7 +448,7 @@ impl Sniper {
                 .get_doc(0)
                 .and_then(|doc| self.u.button(&doc, "Take lead request", true))
                 .filter(win::enabled)
-                .map(|b| win::click(&b).is_ok())
+                .map(|b| (if cfg!(target_os = "macos") { win::real_click(&b).or_else(|_| win::click(&b)) } else { win::click(&b) }).is_ok())
                 .unwrap_or(false);
             if pressed {
                 log(&self.app, "Take lead request pressed");
